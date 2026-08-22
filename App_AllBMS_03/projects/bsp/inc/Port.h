@@ -10,19 +10,19 @@
 #define DCDCEN_PORT        GPIOC
 #define DCDCEN_PIN       GPIO_PIN_3
 
-/* 注:新板 M5V(SP0M18 buck)/M3V3(AMS1117)由硬件自使能,非 MCU 控制;PC1/PC0 实为 P4 连接器信号(疑 MACC/MPRE_DSG)。
- * 固件仅在 Port_Config 置上电稳定态,已移除休眠/深睡电源轨误操作。语义/极性重定义待 PCB 网表确认(见 plans 第2层)。 */
-#define M5V_CTRL_PORT      GPIOC
-#define M5V_CTRL_PIN       GPIO_PIN_1
-
-#define M3V3_CTRL_PORT     GPIOC
-#define M3V3_CTRL_PIN      GPIO_PIN_0
+/* PC0/PC1/PC2:P4 连接器状态输入(低有效),按原理图 */
+#define PRE_DSG_PORT   GPIOC
+#define PRE_DSG_PIN    GPIO_PIN_0   /* 预放电状态 */
+#define ACC_PORT       GPIOC
+#define ACC_PIN        GPIO_PIN_1   /* ACC 点火/配件 */
+#define CRG_PORT       GPIOC
+#define CRG_PIN        GPIO_PIN_2   /* 充电检测 */
 
 #define LED_PORT           GPIOC
 #define LED_PIN          GPIO_PIN_5
 
-#define AFE_PORT         GPIOC
-#define AFE_MCUIO_PIN    GPIO_PIN_2	
+#define AFE_PORT         GPIOB
+#define AFE_MCUIO_PIN    GPIO_PIN_1	
 #define YDG              GPIO_PIN_13
 
 #define HEAT_PORT              GPIOA
@@ -49,7 +49,7 @@
 #define WAKE_BLE_PIN          GPIO_PIN_7         // BLE (PC7) polled
 
 #define WAKE_KEY_PORT         GPIOB
-#define WAKE_KEY_PIN          GPIO_PIN_2         // Key (PB2) polled
+#define WAKE_KEY_PIN          GPIO_PIN_2         // EKEY 按键 (PB2),按下低有效,轮询唤醒
 
 
 #define WAKE_UART_PORT        GPIOD

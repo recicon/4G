@@ -106,14 +106,12 @@ void Port_Config(void)
 
   PortInit(DCDCEN_PORT, DCDCEN_PIN, GPIO_Mode_Out_PP);
   GPIO_SetBits(DCDCEN_PORT, DCDCEN_PIN);
-  /* 新板:M5V(SP0M18 buck 自使能)/M3V3(AMS1117 常开)非 MCU 控制;PC1/PC0 实为 P4 连接器信号(疑 MACC/MPRE_DSG)。
-   * 此处仅置上电稳定态(PC1 高、PC0 低),已不再随休眠翻转;电源断电统一经 PC3=DCDC_EN。完整语义/极性待网表确认。 */
-  PortInit(M5V_CTRL_PORT, M5V_CTRL_PIN, GPIO_Mode_Out_PP);
-  GPIO_SetBits(M5V_CTRL_PORT, M5V_CTRL_PIN);
-  PortInit(M3V3_CTRL_PORT, M3V3_CTRL_PIN, GPIO_Mode_Out_PP);
-  GPIO_ResetBits(M3V3_CTRL_PORT, M3V3_CTRL_PIN);
+  /* PC0/PC1/PC2:P4 连接器状态输入(PRE_DSG/ACC/CRG,低有效);读入 uRelaySt 随 Modbus 上报 */
+  PortInit(PRE_DSG_PORT, PRE_DSG_PIN, GPIO_Mode_Input);
+  PortInit(ACC_PORT,     ACC_PIN,     GPIO_Mode_Input);
+  PortInit(CRG_PORT,     CRG_PIN,     GPIO_Mode_Input);
   PortInit(LED_PORT, LED_PIN, GPIO_Mode_Out_PP);
-  PortInit(AFE_PORT, AFE_MCUIO_PIN, GPIO_Mode_Out_PP);
+  PortInit(AFE_PORT, AFE_MCUIO_PIN, GPIO_Mode_Out_PP);   /* AFE_MCUIO 已挪至 PB1,保留上电置高 */
   PortInit(GPIOB, YDG, GPIO_Mode_Out_PP);  //hardware watchdog
   PortInit(HEAT_PORT, HEAT_HTCTRL_PIN ,GPIO_Mode_Out_PP);  //heating
 	PortInit(FSEN_PORT, HEAT_FSEN_PIN  ,GPIO_Mode_Out_PP);  //heating
@@ -121,10 +119,8 @@ void Port_Config(void)
   PortInit(WAKE_CHG_PORT, WAKE_CHG_PIN, GPIO_Mode_Input);
   PortInit(WAKE_LOAD_PORT, WAKE_LOAD_PIN, GPIO_Mode_Input);
   PortInit(WAKE_KEY_PORT, WAKE_KEY_PIN, GPIO_Mode_Input);  // Key button
-	PortInit(WAKE_AFE_PORT, WAKE_AFE_PIN, GPIO_Mode_Input);  
+	PortInit(WAKE_AFE_PORT, WAKE_AFE_PIN, GPIO_Mode_Input);
   GPIO_SetBits(AFE_PORT, AFE_MCUIO_PIN);
-
-
 }
 
 void System_operation(void)
@@ -150,7 +146,7 @@ void System_operation(void)
 }
 static bool Sleep_WakeEventCheck(void)
 {
-    /* KEY (PB0) polled */
+    /* EKEY (PB2) 按下低有效:电平轮询 */
     if (GPIO_ReadInputDataBit(WAKE_KEY_PORT, WAKE_KEY_PIN) == RESET) {
         return true;
     }
@@ -203,7 +199,7 @@ void Sleep_WakeupConfig(void)
     EXTI_InitStructure.EXTI_LineCmd = ENABLE;
     EXTI_InitPeripheral(&EXTI_InitStructure);
 
-    /* CAN(PB7/EXTI7) 与 RS485(PA8/EXTI8) 唤醒已按需求移除;仅保留 AFE 唤醒 */
+    /* CAN/RS485/EKEY(PB2) 中断唤醒已移除;EKEY 改纯轮询,仅保留 AFE EXTI4 唤醒 */
 
     /* Enable NVIC for wake-up EXTI interrupts */
     NVIC_InitStructure.NVIC_IRQChannel                   = EXTI4_IRQn;

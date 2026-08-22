@@ -132,9 +132,9 @@ typedef struct
             uint16_t bPos:    2;
             uint16_t bBm1:    2;
             uint16_t bBm2:    2;
-            uint16_t bSec:    2;
-            uint16_t bFan1:   2;
-            uint16_t bFan2:   2;
+            uint16_t bAcc:    2;      /* PC1 ACC 输入(低有效) */
+            uint16_t bCrg:    2;      /* PC2 CRG 充电输入(低有效) */
+            uint16_t bPreDsg: 2;      /* PC0 PRE_DSG 预放电输入(低有效) */
         }tBits;
     }uRelaySt;
     tDiagLecuData tLecu;

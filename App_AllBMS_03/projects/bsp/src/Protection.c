@@ -480,6 +480,11 @@ void Fet_Status(void)
     g_tDiagnosticMsg.uRelaySt.tBits.bNeg = dsg;
 		g_tDiagnosticMsg.uRelaySt.tBits.bPre = pdsg;
   }
+
+  /* PC0/PC1/PC2 外部状态输入(低有效);整字随 Modbus 上报,不参与控制 */
+  g_tDiagnosticMsg.uRelaySt.tBits.bPreDsg = (GPIO_ReadInputDataBit(PRE_DSG_PORT, PRE_DSG_PIN) == RESET) ? 1 : 0;
+  g_tDiagnosticMsg.uRelaySt.tBits.bAcc    = (GPIO_ReadInputDataBit(ACC_PORT,     ACC_PIN)     == RESET) ? 1 : 0;
+  g_tDiagnosticMsg.uRelaySt.tBits.bCrg    = (GPIO_ReadInputDataBit(CRG_PORT,     CRG_PIN)     == RESET) ? 1 : 0;
   
  
 

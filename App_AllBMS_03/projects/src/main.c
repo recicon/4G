@@ -113,7 +113,7 @@ void Init_Handle(void)
     FaultLevelInit();
     AFEParam_Config();
     CAN_User_Init();
-    ble_init();
+    //ble_init();
 #if EN_4GCOMM
     Comm4G_Init();
 #endif
@@ -137,7 +137,7 @@ int main(void)
         l_u64TickMs = GetTick_ms();
         execute_timer_tasks(l_u64TickMs);
         MosCtrl();
-        ble_loop();
+        //ble_loop();
 #if EN_4GCOMM
         Comm4G_Loop();
 #endif

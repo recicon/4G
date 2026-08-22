@@ -1198,7 +1198,20 @@ void ExecMainMsgProcess(void)
 
 void ExecBleMsgProcess(void)
 {
+   static uint64_t s_tsBleOk = 0;   /* 蓝牙连接态最后有效帧时刻(通信诊断基准) */
    sUARTMsgType* sRxMsg = &g_sBleRtxMsg;
+
+   /* 蓝牙通信诊断(仅连接态):未连接或 eDiagBluComm 禁用则持续刷基准=永不超时并清故障;
+      连接中久无有效帧则置 u1BluCommFlg。避免平时无人连蓝牙时误报。 */
+   if (app_cmn_env.conn_stat != AT_STAT_CONN
+       || !(g_tBatPackCtrl.tEESpec.wDiagFltSet & (1u << eDiagBluComm)))
+   {
+       s_tsBleOk = GetTick_ms();
+       g_tBatPackInfo.tBmDiagVal.tBits.u1BluCommFlg = 0;
+   }
+   else if (GetTick_ms() - s_tsBleOk > BLU_COMM_TIMEOUT_MS)
+       g_tBatPackInfo.tBmDiagVal.tBits.u1BluCommFlg = 1;
+
    if (sRxMsg->r_index == 0) LogMemorySendPoll(USARTy);   /* 空闲拍：推进日志分批发送(BLE) */
    if(sRxMsg->r_index > 0)
     { g_u64LastCommMs = GetTick_ms();
@@ -1220,7 +1233,7 @@ void ExecBleMsgProcess(void)
            if (Ok == ExecModbusMasterProcess(USARTy,sRxMsg))
            {        
                g_tBatPackInfo.tBmDiagVal.tBits.u1BluCommFlg = 0;
-            
+               s_tsBleOk = GetTick_ms();   /* 好帧刷新蓝牙通信基准 */
            }
              	memset(sRxMsg->rbuf, 0, sRxMsg->r_index);	
 				sRxMsg->r_index = 0;
@@ -1235,11 +1248,22 @@ void ExecBleMsgProcess(void)
 /* 4G(USART1)消息处理:与 ExecBleMsgProcess 同构,承载与 485 一致的 Modbus 协议 */
 void Exec4GMsgProcess(void)
 {
+   static uint64_t s_ts4GOk = 0;   /* 最后收到 4G 有效帧时刻(通信诊断基准) */
    sUARTMsgType* sRxMsg = &g_s4GRtxMsg;
+
+   /* 4G 通信诊断(透传下无连接状态可看;后台常轮询→无条件超时视为掉线):
+      eDiag4GComm 禁用则持续刷基准+清故障;使能且久无有效帧则置 u14GCommFlg。 */
+   if (!(g_tBatPackCtrl.tEESpec.wDiagFltSet & (1u << eDiag4GComm)))
+   {
+       s_ts4GOk = GetTick_ms();
+       g_tBatPackInfo.tBmDiagVal.tBits.u14GCommFlg = 0;
+   }
+   else if (GetTick_ms() - s_ts4GOk > G4_COMM_TIMEOUT_MS)
+       g_tBatPackInfo.tBmDiagVal.tBits.u14GCommFlg = 1;
    if (sRxMsg->r_index == 0) LogMemorySendPoll(USART1);   /* 空闲拍推进日志分批发送(4G) */
    if (sRxMsg->r_index > 0)
    {
-       g_u64LastCommMs = GetTick_ms();
+				g_u64LastCommMs = GetTick_ms();
        bool is_end = false;
        if (sRxMsg->Timeout_ms == 0)
            is_end = true;
@@ -1248,7 +1272,10 @@ void Exec4GMsgProcess(void)
        if (is_end)
        {
            if (Ok == ExecModbusMasterProcess(USART1, sRxMsg))
+           {
                g_tBatPackInfo.tBmDiagVal.tBits.u14GCommFlg = 0;
+               s_ts4GOk = GetTick_ms();   /* 好帧刷新 4G 通信基准 */
+           }
            memset(sRxMsg->rbuf, 0, sRxMsg->r_index);
            sRxMsg->r_index = 0;
        }

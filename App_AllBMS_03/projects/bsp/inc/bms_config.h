@@ -93,12 +93,15 @@
 #define EN_BLUCOMM              1               /* 使能蓝牙 */
 #define EN_4GCOMM               1               /* 使能4G */
 
+/* 蓝牙连接态通信超时:conn_stat==CONN 且久无有效帧则置 u1BluCommFlg(受 eDiagBluComm 使能) */
+#define BLU_COMM_TIMEOUT_MS     180000UL
+
 /*============================================================================
  *                    4G(A7670C)通信配置 —— 仅 EN_4GCOMM=1 时生效
  *  服务器/APN 先用宏硬编码(TCP 透传承载与 485 一致的 Modbus 报文)
  *============================================================================*/
 #if EN_4GCOMM
-#define G4_UART_BAUD            115200          /* 4G模块 USART1 波特率 */
+#define G4_UART_BAUD            9600         	 /* 4G模块 USART1 波特率 */
 #define G4_APN                  "CMNET"         /* PDP APN(按运营商SIM卡修改) */
 #define G4_SERVER_ADDR          "47.100.0.1"    /* TCP服务器 IP 或域名 */
 #define G4_SERVER_PORT          6000            /* TCP服务器端口 */

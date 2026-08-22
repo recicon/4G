@@ -1,18 +1,18 @@
 /**
  * @file Comm4G_uart.c
- * @brief 4G(A7670C)物理层:USART1 中断收字节入环形缓冲 + 轮询发送
+ * @brief 4G(A7670C)物理层:USART1 与 485 同款中断收发(全双工,无 DE 方向控制)
  *
- * 参照 bsp/src/Usart_Com.c 的中断收发风格(与 485/UART5 一致),
- * 但接收改为写入私有环形缓冲,供 AT 层按行/URC 消费。
- * 选中断而非 DMA:不占 DMA 通道、无 remap 依赖,115200 下 M4 中断收字节无压力,
- * 环形缓冲同样抗溢出。
+ * 收:RXDNE 中断逐字节直写 g_s4GRtxMsg.rbuf[r_index++] + 刷 Timeout_ms,
+ *     由 Exec4GMsgProcess(App.c)按字节超时完帧(照抄 USART485_IRQHandler,去 DE)。
+ * 发:SCI_GeneralSendParamOut 装帧进 g_s4GRtxMsg.wbuf 后 Comm4G_UartTxStart 开 TXDE
+ *     中断逐字节发,TXC 收尾。4G 为全双工,发送期间 RXDNE 保持使能(收发可并行)。
  */
 #include "Comm4G_uart.h"
 
 #if EN_4GCOMM
 
 #include "n32wb43x.h"
-#include <string.h>
+#include "Usart_Com.h"      /* g_s4GRtxMsg / sUARTMsgType / UART_RD_MAX_SIZE */
 
 /* ===== USART1 资源(按原理图:PB6=TX, PB7=RX) ===== */
 #define G4U_USART            USART1
@@ -23,13 +23,7 @@
 #define G4U_RX_PIN           GPIO_PIN_7
 #define G4U_IRQn             USART1_IRQn
 /* !!! 待数据手册核对:PB6/PB7 上 USART1 的复用编号(候选 GPIO_AF0/AF1/AF4_USART1) */
-#define G4U_GPIO_AF          GPIO_AF4_USART1
-
-/* ===== 接收环形缓冲(中断写 head,主循环读 tail) ===== */
-#define G4U_RX_RING_SIZE     512u
-static volatile uint8_t  s_rxRing[G4U_RX_RING_SIZE];
-static volatile uint16_t s_rxHead = 0;
-static volatile uint16_t s_rxTail = 0;
+#define G4U_GPIO_AF          GPIO_AF0_USART1
 
 void Comm4G_UartInit(void)
 {
@@ -71,75 +65,49 @@ void Comm4G_UartInit(void)
     USART_InitStructure.Mode                = USART_MODE_RX | USART_MODE_TX;
     USART_Init(G4U_USART, &USART_InitStructure);
 
-    s_rxHead = 0;
-    s_rxTail = 0;
     USART_ConfigInt(G4U_USART, USART_INT_RXDNE, ENABLE);
     USART_Enable(G4U_USART, ENABLE);
 }
 
-void Comm4G_UartTxBytes(const uint8_t *buf, uint16_t len)
+/* 启动发送:g_s4GRtxMsg.wbuf/w_num 已装好,开 TXDE 中断逐字节发(不阻塞超级循环) */
+void Comm4G_UartTxStart(void)
 {
-    uint16_t i;
-    for (i = 0; i < len; i++)
-    {
-        USART_SendData(G4U_USART, buf[i]);
-        while (USART_GetFlagStatus(G4U_USART, USART_FLAG_TXDE) == RESET) { }
-    }
-    /* 等待最后一字节移位完成,确保方向/时序干净 */
-    while (USART_GetFlagStatus(G4U_USART, USART_FLAG_TXC) == RESET) { }
+    g_s4GRtxMsg.w_index = 0;
+    USART_ConfigInt(G4U_USART, USART_INT_TXDE, ENABLE);
 }
 
-void Comm4G_UartTxStr(const char *s)
-{
-    Comm4G_UartTxBytes((const uint8_t *)s, (uint16_t)strlen(s));
-}
-
-uint16_t Comm4G_UartRxAvail(void)
-{
-    return (uint16_t)((s_rxHead + G4U_RX_RING_SIZE - s_rxTail) % G4U_RX_RING_SIZE);
-}
-
-uint16_t Comm4G_UartRxFree(void)
-{
-    return (uint16_t)((G4U_RX_RING_SIZE - 1u) - Comm4G_UartRxAvail());   /* 满判牺牲一格,有效容量 511 */
-}
-
-int Comm4G_UartRxGetByte(void)
-{
-    uint8_t b;
-    if (s_rxHead == s_rxTail)
-        return -1;
-    b = s_rxRing[s_rxTail];
-    s_rxTail = (uint16_t)((s_rxTail + 1u) % G4U_RX_RING_SIZE);
-    return (int)b;
-}
-
-uint16_t Comm4G_UartRxFetch(uint8_t *dst, uint16_t max)
-{
-    uint16_t n = 0;
-    int c;
-    while (n < max && (c = Comm4G_UartRxGetByte()) >= 0)
-        dst[n++] = (uint8_t)c;
-    return n;
-}
-
-void Comm4G_UartRxFlush(void)
-{
-    s_rxTail = s_rxHead;
-}
-
-/* USART1 接收中断:逐字节写环形缓冲,满则丢弃最新字节(保护不覆盖未读) */
+/* USART1 中断:RXDNE 直写 rbuf + 刷 Timeout;TXDE 逐字节发 wbuf;TXC 收尾。全双工,无 DE。 */
 void USART1_IRQHandler(void)
 {
     if (USART_GetIntStatus(G4U_USART, USART_INT_RXDNE) != RESET)
     {
-        uint8_t  d    = (uint8_t)USART_ReceiveData(G4U_USART);   /* 读 DAT 清 RXDNE */
-        uint16_t next = (uint16_t)((s_rxHead + 1u) % G4U_RX_RING_SIZE);
-        if (next != s_rxTail)
+        uint8_t d = (uint8_t)USART_ReceiveData(G4U_USART);   /* 读 DAT 清 RXDNE */
+        if (g_s4GRtxMsg.r_index < UART_RD_MAX_SIZE)
         {
-            s_rxRing[s_rxHead] = d;
-            s_rxHead = next;
+            g_s4GRtxMsg.rbuf[g_s4GRtxMsg.r_index++] = d;
+            g_s4GRtxMsg.Timeout_ms = g_s4GRtxMsg.Need_ms;
         }
+    }
+
+    if (USART_GetIntStatus(G4U_USART, USART_INT_TXDE) != RESET)
+    {
+        if (g_s4GRtxMsg.w_index < g_s4GRtxMsg.w_num)
+        {
+            USART_SendData(G4U_USART, g_s4GRtxMsg.wbuf[g_s4GRtxMsg.w_index++]);
+        }
+        else
+        {
+            USART_ConfigInt(G4U_USART, USART_INT_TXC, ENABLE);
+            USART_ConfigInt(G4U_USART, USART_INT_TXDE, DISABLE);
+            g_s4GRtxMsg.w_index = 0;
+            g_s4GRtxMsg.w_num   = 0;
+        }
+    }
+
+    if (USART_GetIntStatus(G4U_USART, USART_INT_TXC) == SET)
+    {
+        USART_ClrIntPendingBit(G4U_USART, USART_INT_TXC);
+        USART_ConfigInt(G4U_USART, USART_INT_TXC, DISABLE);
     }
 }
 
