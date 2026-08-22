@@ -1,0 +1,14 @@
+App_AllBMS_02 统一固件 版本变更记录
+产品: H17S100A4TA(17S) / H24S100A4TA(24S)。版本号见 bms_config.h(VERSION_MAJOR.MINOR.BUILD，两型号 BUILD 号各自独立)。
+说明: 本文件自 V0.1.5(17S)/V0.1.8(24S) 起记录；此前版本未建立变更日志。
+
+============================================================
+V0.1.5(17S) / V0.1.8(24S)   2026-07-27
+------------------------------------------------------------
+1 增加 PB12 硬件看门狗 WAKE 输入(EXTI12，与 SIF PB11 共用 EXTI15_10 向量)：捕获后中断里立即喂狗(PB13/YDG)并置保存请求；主循环保存运行数据(SOC/Ah/循环/运行时间)到 EEPROM，随后硬重启 AFE(AFE_RST + 延时300ms + DVC1124_Init + AFEParam_Config)。实现"关闭前保存数据"。
+2 ProtectSCD 增加负载移除检测防抖(DSGDET/PA7 高电平连续 3×100ms 才判定负载断开)，避免负载检测抖动误恢复已锁存的短路故障。
+3 [安全] 修复 Modbus 写多寄存器(0x10)越界写：写范围改用 WRITE_HOLDING_END(原误用读映射 REG_HOLDING_END 会放行越界)；每个可写结构体 memcpy 前加结束边界校验；分发器增加帧长/字节数校验。同时删除死代码 ModbusProEx.c/.h(未编译、无调用，且藏同款漏洞)。
+4 修复保护逻辑缺陷：(a) ProtectUV/ProtectOV 去抖计数器清错(应清 usUVDelayCnt / usOVRDelayCnt)，2s 去抖不再退化为累计命中；(b) ProtectOCD1/OCD2 充电恢复分支误清欠压标志，改为正确清 Ocd1/Ocd2 标志(否则一充电即清欠压且 OCD 永不经充电解除)；(c) 重新启用 OCV 平台区可靠性判定 IsOcvCalibReliable，避免在磷酸铁锂平台区做 OCV 标定导致 SOC 误差。
+5 单体/总压统一三级电压保护框架(充放对称)：2级(容量参考 tCellVolt[1]/[4])仅置标志供 SOC/SOH 交叉校验；软件总压3级(tBattVolt[2]/[5])置 Ov/Uv → 关 MOS + 标定 SOC 不告警，带总压守卫防越限误清；单体3级(=AFE COV/CUV)同样只关 MOS 不告警；到充/放截止电压(wCellVolMax/wCellVolMin)才告警；各档带触发/释放去抖(2/3 ×100ms)，触发阈值==0 表示该档禁用；满充静置时充 MOS 已关且充流截止即快速清 Ov_Flg，避免误报 eBmErr。
+
+备注: 本版本参考蓝牙版(App_BleBMS_01)4.9-4.12 变更审计后移植；OTA 变砖(日志区/暂存区重叠)因本项目日志在外部 SPI flash、暂存在内部 flash 天然隔离，无需处理。

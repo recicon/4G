@@ -5,6 +5,12 @@ App_AllBMS_03/projects/MDK-ARM/Objects/
 App_AllBMS_03/projects/MDK-ARM/Listings/
 App_AllBMS_03/projects/MDK-ARM/DebugConfig/
 App_AllBMS_03/projects/MDK-ARM/RTE/
+App_AllBMS_04/projects/MDK-ARM/Objects/
+App_AllBMS_04/projects/MDK-ARM/Listings/
+App_AllBMS_04/projects/MDK-ARM/DebugConfig/
+App_AllBMS_04/projects/MDK-ARM/RTE/
+BootLoader_24S80A/projects/MDK-ARM/Objects/
+BootLoader_24S80A/projects/MDK-ARM/Listings/
 
 # ============================================================
 #  Keil / IDE per-user state (not portable across machines)
