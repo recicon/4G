@@ -31,7 +31,7 @@
 #define REG_HOLDING_START        0u
 #define REG_HOLDING_END          (REG_HOLDING_START + N_REG_HOLDING_SIZE)    
 
-#define N_WRITE_HOLDING_SIZE     ((sizeof(tHcuPowerCmd)+sizeof(tDignoseParamIn)+sizeof(tFaultDataParam)+sizeof(tEERunParam)+sizeof(tEESpecParam)+sizeof(tBleName)+1)/2)
+#define N_WRITE_HOLDING_SIZE     ((sizeof(tHcuPowerCmd)+sizeof(tDignoseParamIn)+sizeof(tFaultDataParam)+sizeof(tEERunParam)+sizeof(tEESpecParam)+sizeof(tBleName)+sizeof(tUniqueId)+1)/2)
 #define WRITE_HOLDING_START      0u
 #define WRITE_HOLDING_END        (WRITE_HOLDING_START + N_WRITE_HOLDING_SIZE)
 

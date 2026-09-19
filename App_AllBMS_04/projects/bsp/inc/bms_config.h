@@ -64,8 +64,8 @@
     #define PRODUCT_VER                 1u
     #define VERSION_PRODUCT             {"H24S100A4TA"}
     #define VERSION_MAJOR               0
-    #define VERSION_MINOR               1
-    #define VERSION_BUILD               8
+    #define VERSION_MINOR               0
+    #define VERSION_BUILD               1
 
     /* 硬件参数 */
     #define N_PACK_CELL                 24          /* 电芯数量 */
@@ -87,11 +87,11 @@
     #define VERSION_PRODUCT             {"H24S80A4TA"}
     #define VERSION_MAJOR               0
     #define VERSION_MINOR               1
-    #define VERSION_BUILD               0
+    #define VERSION_BUILD               1
 
     /* 硬件参数 */
     #define N_PACK_CELL                 24          /* 电芯数量 */
-    #define N_PACK_TEMP                 6           /* 温度采集点数：AFE 2 + MNTC3/4 + 新增 PA3/PA2 两路 */
+    #define N_PACK_TEMP                 4           /* 温度采集点数：AFE 2 + MNTC3/4。PA2=AFE点火、PA3=FSEN，均非温度输入 */
     /* 以下电气参数取自 D:/AIcode/ble/App_BleBMS_01 的 MODEL_24S80A 块(同一 80A 硬件规格) */
     #define N_BATT_CAPACITY             500         /* 电池容量 0.1Ah */
     #define PACK_CHG_MAX_CUR            2500        /* 最大充电电流 0.1A */
@@ -112,6 +112,8 @@
  *                          公共配置
  *============================================================================*/
 /* AFE配置 */
+#define N_PACK_CELL_MIN          4              /* 最小电芯数：AFE 第1~4节无屏蔽位、硬件恒使能，
+                                                   自动识别串数时的下界，防止识别成 0 后除零/负下标 */
 #define N_LECU_NUM              1               /* AFE数量 */
 
 /* 功能开关 */
@@ -119,9 +121,10 @@
 #define EN_BLUCOMM              1               /* 使能蓝牙 */
 #define EN_4GCOMM               1               /* 使能4G */
 
-/* 蓝牙连接态通信超时：conn_stat==CONN 且久无有效帧才置 u1BluCommFlg
- * (蓝牙非常驻连接，若无条件超时会在平时无人连接时持续误报) */
-#define BLU_COMM_TIMEOUT_MS     180000UL
+/* 蓝牙通信超时 1 分钟。仅在连接态计时：conn_stat != CONN 时 ExecBleMsgProcess 每拍刷新
+ * 基准并清故障，断开期间完全不做时间判断（蓝牙非常驻连接，无条件超时会在平时无人
+ * 连接时持续误报）。连接中超过本时长没收到合法帧才置 u1BluCommFlg。 */
+#define BLU_COMM_TIMEOUT_MS      60000UL
 
 /*============================================================================
  *              4G(UMA223-H)通信配置 —— 仅 EN_4GCOMM=1 时生效
@@ -130,7 +133,8 @@
  *============================================================================*/
 #if EN_4GCOMM
 #define G4_UART_BAUD            9600            /* USART1 波特率，须与模块 OPEN 固件一致 */
-#define G4_COMM_TIMEOUT_MS      180000UL        /* 通信超时(置4G故障) ms */
+#define G4_COMM_TIMEOUT_MS      600000UL        /* 通信超时 10 分钟(置4G故障)。透传下看不到
+                                                   连接状态，故无条件计时，超时即视为掉线 */
 #endif
 
 /* 循环配置 */

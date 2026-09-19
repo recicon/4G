@@ -9,8 +9,13 @@
 #define __COMM4G_UART_H__
 
 #include "bms_config.h"
+#include <stdint.h>          /* 下面的 g_dw4GRxCnt 用到 uint32_t，本头文件原先不带任何类型来源 */
 
 #if EN_4GCOMM
+
+/* USART1 累计收到的字节数。G4_WAIT_READY 用它判断"模块是否还在吐开机横幅"：
+   横幅期间快速增长，模块说完话就停住，据此提前进入透传而不必死等固定秒数。 */
+extern volatile uint32_t g_dw4GRxCnt;
 
 /* USART1 初始化(时钟/GPIO/NVIC/RXDNE 中断) */
 void Comm4G_UartInit(void);

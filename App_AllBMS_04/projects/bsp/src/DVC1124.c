@@ -14,6 +14,11 @@ bool g_bCellCountDone = false;  // 串数识别完成标志
 
 static SI2C_HANDLE SI2C_handle;
 
+/* AFE 配置寄存器(R81~R121)是否已成功写入。注意它与 u1AfeCommFlg 含义不同：
+   后者只反映"最近一次读是否成功"，读通就会被清零(DVC1124_ReadRegs)，
+   但配置是否写进去过，只有这个标志知道。 */
+static bool s_bAfeCfgOk = false;
+
 #define AFEI2C_SDA_GPIOx 	GPIOB
 #define AFEI2C_SCL_GPIOx 	GPIOB
 #define AFEI2C_SDA_Pin 	  GPIO_PIN_9
@@ -144,6 +149,10 @@ bool DVC1124_InitRegs(void)
   return DVC1124_WriteRegs(AFE_ADDR_R(81), sizeof(DVC1124_PresetConfigRegData_R81To121));
 }
 
+/* ⚠ 名不副实：它并不复位 AFE。R1.CST 是 CHIP_ST「本次因何唤醒」的状态字段，
+   0000~1000 是状态读值，只有 1110(进休眠)/1111(进关断)是命令 —— 这里写的 0x0D
+   在字段说明里是未定义值。休眠唤醒路径已改用 DVC1124_WakeRestore()，不再调它；
+   开机路径 AFE_Iicinit() 仍保留原样(已验证可用)，暂不动。 */
 bool AFE_RST(void)
 {
   g_AfeRegs.R1.CST = 0xd;
@@ -164,6 +173,11 @@ void DVC1124_Init(void)
   if (!DVC1124_InitRegs())
   {
     g_tBatPackInfo.tBmDiagVal.tBits.u1AfeCommFlg = 1;
+    s_bAfeCfgOk = false;
+  }
+  else
+  {
+    s_bAfeCfgOk = true;
   }
   GPM_Setup();
   CleanError();
@@ -186,15 +200,54 @@ void AFE_Iicinit(void)
   DVC1124_Init();
 }
 
+/* 休眠唤醒后的 AFE 完整恢复。三段，缺一不可：
+   ① 总线唤醒电平：SCL=1 / SDA=0 保持 3ms。AFE 在 CST=0x0E 下不响应 I2C，所以不能靠
+      发 I2C 去叫醒它 —— DVC1124.h 对 CST 的说明里 0001 就是「从休眠被 I2C 通信唤醒」。
+      Sleep_GpioRestore() 也会无意产生同样电平(先置高 PB8 再动 PB9)，但只有微秒级，不够长。
+   ② 重配：AFE 醒来后配置不保留。实测只做①时 GP 温度通道读回 0，DVC1124_Calc_BatTemp()
+      走无效码 255 → 温度显示 215℃(255 减去 +40 偏移)，而 ProtectWait() 见到 0xFF 就置
+      waitpro_temp，进而关加热并把 MOS 拉掉。DVC1124_Init() 负责 R81~R121 预置块与
+      GPM_Setup()(GP1/GP4 = 温度输入)，AFEParam_Config() 负责产品参数(串数掩码/OV/UV/
+      SCD/OCD2/OCC2) —— 两者必须成对，开机路径也是 main.c 的 AFE_Iicinit() → AFEParam_Config()。
+   ③ 稳定延时：必须排在②之前，见下面 Delay_ms(300) 处的说明。
+   刻意不调 AFE_RST()：CST 的 0x0D 在 DVC1124.h 的字段说明里是未定义值，该字段是
+   「本次因何唤醒」的状态位，只有 0x0E/0x0F 才是命令。 */
+void DVC1124_WakeRestore(void)
+{
+  GPIO_InitType io;
+  GPIO_InitStruct(&io);
+  io.Pin          = AFEI2C_SCL_Pin | AFEI2C_SDA_Pin;
+  io.GPIO_Current = GPIO_DC_4mA;
+  io.GPIO_Pull    = GPIO_No_Pull;
+  io.GPIO_Mode    = GPIO_Mode_Out_PP;
+  GPIO_InitPeripheral(GPIOB, &io);
+  GPIO_SetBits(GPIOB,   AFEI2C_SCL_Pin);   /* SCL = 1 */
+  GPIO_ResetBits(GPIOB, AFEI2C_SDA_Pin);   /* SDA = 0，保持住 */
+  Delay_ms(3);
+  SI2C_Init(&SI2C_handle, AFEI2C_SDA_GPIOx, AFEI2C_SCL_GPIOx,
+            AFEI2C_SDA_Pin, AFEI2C_SCL_Pin, 5);
+
+  /* ⚠ 这 300ms 必须排在 DVC1124_Init() 之前，顺序不能反：DVC1124_Init() → GPM_Setup()
+     → Read_NFRT() 要读 R126 的出厂熔丝修调值 F1RT(复位默认 0x80，Rpu = 6800 + F1RT*25)。
+     AFE 刚从休眠醒来时熔丝尚未装载，F1RT 读回 0 → Rpu 由 10000Ω 塌成 6800Ω，
+     而 GP_res 与 Rpu 成正比 —— 每个温度虚高约 10℃(实测 30℃ 读成 40℃)。
+     这种「数值看着正常其实是错的」比 215℃ 那种明显无效值更危险。
+     开机路径 AFE_Iicinit() 本来就是 Delay_ms(300) 排在 DVC1124_Init() 之前，此处对齐。
+     顺带也满足「等 AFE 跑完一个测量周期」，首轮 V1P8/VGP 不会是 0。 */
+  Delay_ms(300);
+  DVC1124_Init();        /* R81~R121 预置块 + GPM_Setup()(含 Read_NFRT) + CleanError() */
+  AFEParam_Config();     /* 串数掩码 / OV / UV / SCD / OCD2 / OCC2 */
+}
+
 void DVC1124_Sleep(void){
   g_AfeRegs.R1.CST=0x0E;
   DVC1124_WriteRegs(AFE_ADDR_R(1),1);
 }
 void DVC1124_WakeUp(void){
-	AFE_RST();
-	Delay_ms(300); // 延时（确保AFE芯片至少完成一个周期的电压和电流值的测量）
-	DVC1124_Init();
-	AFEParam_Config();
+//	AFE_RST();
+//	Delay_ms(300); // 延时（确保AFE芯片至少完成一个周期的电压和电流值的测量）
+//	DVC1124_Init();
+//	AFEParam_Config();
 	CleanError();
 }
 void DVC1124_Offmos(void){
@@ -430,16 +483,21 @@ void OverTempProtect(u8 temp)
 {
   float t;
   u16 VCT;
+  /* 原来读失败时 t 未初始化仍参与判断，可能误清 bOTC 放行均衡。
+     改为只在读成功时判定；读失败按过温处理（禁均衡），取安全侧。 */
   if (DVC1124_ReadRegs(AFE_ADDR_R(13), 2))
   {
     VCT = (g_AfeRegs.R13_14.VCT_H << 8) | g_AfeRegs.R13_14.VCT_L;
     t = VCT * 0.24467f - 271.3f;
+    if (t >= temp)
+      bOTC = 1;
+    else
+      bOTC = 0;
   }
-
-  if (t >= temp)
-    bOTC = 1;
   else
-    bOTC = 0;
+  {
+    bOTC = 1;
+  }
 }
 
 void Balance_Contrl(u32 vlaue)
@@ -532,6 +590,7 @@ void BrokenDetect(void)
 {
   uint8_t i,j,k;
   static bool num_ctr = true;
+  bool measured = false;
   bool broken = false;
   int uw_cellvotage[24] = {0};
   if (DVC1124_ReadRegs(AFE_ADDR_R(109), 1))
@@ -550,16 +609,22 @@ void BrokenDetect(void)
           broken = true;
         }
       }
+      measured = true;   /* 本轮确实采到了一整套电压 */
     }
   }
 
-  if (broken)
+  /* 只有真正采到一整轮电压才更新断线标志。原实现在 I2C 读失败或 COW 未就绪时
+     broken 保持 false，会把上一轮真实的断线标志清掉。 */
+  if (measured)
   {
-    waitpro |= (0x01 << waitpro_Vol);
-  }
-  else
-  {
-    waitpro &= ~(0x01 << waitpro_Vol);
+    if (broken)
+    {
+      waitpro |= (0x01 << waitpro_Vol);
+    }
+    else
+    {
+      waitpro &= ~(0x01 << waitpro_Vol);
+    }
   }
 
   if (uw_cellvotage[g_tBatPackCtrl.tEESpec.byPackCell - 1] != 0 || (uw_cellvotage[g_tBatPackCtrl.tEESpec.byPackCell - 1] == 0 && uw_cellvotage[g_tBatPackCtrl.tEESpec.byPackCell - 2] != 0 ))
@@ -581,13 +646,26 @@ void BrokenDetect(void)
               break;
             }
           }
-          if (AllZero)
+          /* 下界：原来无校验，j 可为 0 → byPackCell=0 → 后续除零与负下标 */
+          if (AllZero && j >= N_PACK_CELL_MIN)
           {
-            num_ctr = false;
-            g_bCellCountDone = true;
+            uint8_t byOldCell = g_tBatPackCtrl.tEESpec.byPackCell;
             g_tBatPackCtrl.tEESpec.byPackCell = j;
-            AFEParam_Config();
-            pro_flg.ProByte = 0;
+            if (SUCCESS == AFEParam_Config())
+            {
+              num_ctr = false;
+              g_bCellCountDone = true;
+              /* 只清「串数配错」造成的误报：未用抽头读 0V 会让 AFE 报 CUV 欠压，
+                 以及本轮按错误串数置的断线标志。短路/过压/过流/温度与串数无关，
+                 原来 pro_flg.ProByte = 0 把它们一并抹掉了。
+                 AFE 硬件锁存位由 AFEParam_Config() 末尾的 CleanError() 负责。 */
+              pro_flg.tBits.Uv_Flg = 0;
+              waitpro &= ~(0x01 << waitpro_Vol);
+            }
+            else
+            {
+              g_tBatPackCtrl.tEESpec.byPackCell = byOldCell;   /* 配置失败回滚，下周期重试 */
+            }
           }
           break;
         }
@@ -602,22 +680,7 @@ void BrokenDetect(void)
 		if(g_bCellCountDone)
 		{
 			Voltage_Acquisition();
-    g_tFaultDataParam.tBattVolt[0].wUpperVal = g_tFaultDataParam.tCellVolt[0].wUpperVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-    g_tFaultDataParam.tBattVolt[0].wLowerVal = g_tFaultDataParam.tCellVolt[0].wLowerVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-    g_tFaultDataParam.tBattVolt[1].wUpperVal = g_tFaultDataParam.tCellVolt[1].wUpperVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-    g_tFaultDataParam.tBattVolt[1].wLowerVal = g_tFaultDataParam.tCellVolt[1].wLowerVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-    g_tFaultDataParam.tBattVolt[2].wUpperVal = g_tFaultDataParam.tCellVolt[2].wUpperVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-      if(g_tFaultDataParam.tBattVolt[2].wUpperVal>MAX_VOLT_BATT_HIGH_UPPER)
-      g_tFaultDataParam.tBattVolt[2].wUpperVal=MAX_VOLT_BATT_HIGH_UPPER;
-      g_tFaultDataParam.tBattVolt[2].wLowerVal = g_tFaultDataParam.tCellVolt[2].wLowerVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-      if(g_tFaultDataParam.tBattVolt[2].wLowerVal>MAX_VOLT_BATT_HIGH_LOWER)
-      g_tFaultDataParam.tBattVolt[2].wLowerVal=MAX_VOLT_BATT_HIGH_LOWER;
-      g_tFaultDataParam.tBattVolt[3].wUpperVal = g_tFaultDataParam.tCellVolt[3].wUpperVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-      g_tFaultDataParam.tBattVolt[3].wLowerVal = g_tFaultDataParam.tCellVolt[3].wLowerVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-      g_tFaultDataParam.tBattVolt[4].wUpperVal = g_tFaultDataParam.tCellVolt[4].wUpperVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-      g_tFaultDataParam.tBattVolt[4].wLowerVal = g_tFaultDataParam.tCellVolt[4].wLowerVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-      g_tFaultDataParam.tBattVolt[5].wUpperVal = g_tFaultDataParam.tCellVolt[5].wUpperVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
-      g_tFaultDataParam.tBattVolt[5].wLowerVal = g_tFaultDataParam.tCellVolt[5].wLowerVal*g_tBatPackCtrl.tEESpec.byLecuNum*g_tBatPackCtrl.tEESpec.byPackCell/100u;
+			FaultLevel_BattVoltByCell();   /* 总压阈值：独立宏 x 实际串数，不再跟随单体 */
 		}
   }
 }
@@ -628,13 +691,21 @@ void Heating_Ctr(void)
     GPIO_SetBits(HEAT_PORT, HEAT_HTCTRL_PIN);
     g_tDiagnosticMsg.uRelaySt.tBits.bBm1 = 1;
   }
-  if (pro_flg.tBits.Uv_Flg || (g_tBatPackInfo.tCell.byTempMin >= TEMP_CELL_HOTCHG_LOW_LOWER_III && !(waitpro &(0x01 << waitpro_temp)))) //放电截止或者高于10度关闭 
+  /* 温度失效必须强制关加热：原写作 (byTempMin >= 10℃ && !waitpro_temp)，
+     探头一坏 waitpro_temp 置位，右半恒假 → 整个 or 项为假 → 加热一直开。
+     现把 waitpro_temp 提成独立的关断条件。 */
+  if (pro_flg.tBits.Uv_Flg || (waitpro & (0x01 << waitpro_temp))
+      || (g_tBatPackInfo.tCell.byTempMin >= TEMP_CELL_HOTCHG_LOW_LOWER_III)) //放电截止/温度失效/高于10度关闭
   {
     GPIO_ResetBits(HEAT_PORT, HEAT_HTCTRL_PIN);
     g_tDiagnosticMsg.uRelaySt.tBits.bBm1 = 0;
-    /* 新板已无 FSEN 加热丝检测脚：原 GPIO_SetBits(HEAT_PORT, HEAT_FSEN_PIN) 实际驱动的是 PA1
-       (02 上 PA1 = TRegAi 温度基准 ADC，属历史 bug)，随 FSEN 一并移除。
-       HTDET(PB0) 仍可读，留作后续"关断后加热丝仍导通"的故障诊断。 */
+    /* 加热丝检测使能：关断加热后若 HTDET(PB0) 仍读到导通，置 FSEN(PA3) 做进一步检测。
+       ⚠ 用 FSEN_PORT 而非 HEAT_PORT —— 02 此处写成 GPIO_SetBits(HEAT_PORT, HEAT_FSEN_PIN)，
+         在 02 上 HEAT_PORT=GPIOA 而 FSEN 实为 GPIOB，等于驱动了错误的引脚(历史 bug)。 */
+    if (GPIO_ReadInputDataBit(HTDET_PORT, HTDET_PIN))
+    {
+      GPIO_SetBits(FSEN_PORT, HEAT_FSEN_PIN);
+    }
   }
 }
 
@@ -643,7 +714,28 @@ void AFE_Handle(void)
 {
   static uint16_t Brokentime = 0;
   static uint8_t num = 0;
+  static uint8_t cfgRetry = 0;
 	if(shallow_sleeping||deep_sleeping) return;
+
+  /* AFE 配置自愈：AFE_Iicinit() 只在开机跑一次，若那一刻 I2C 不通，R81~R121 就再也不会被写入。
+     而 Voltage_Acquisition() 一旦读通就会清掉 u1AfeCommFlg，看起来"已恢复"，实际 AFE 仍停在
+     上电缺省态(保护阈值/均衡/FET 控制全未配置) —— 这种假恢复比直接报错更危险。
+     故按 1s 节流重试，直到配置真正写进去为止。
+     ⚠ 不能直接调 AFE_Iicinit()：它含 303ms 阻塞，会把主循环堵住，
+       影响 485 完帧与喂狗节拍。此处只调不含延时的 DVC1124_Init() + AFEParam_Config()。 */
+  if (!s_bAfeCfgOk)
+  {
+    if (++cfgRetry >= 50)          /* AFE_Handle 周期 20ms × 50 = 1s */
+    {
+      cfgRetry = 0;
+      DVC1124_Init();
+      if (s_bAfeCfgOk)
+      {
+        AFEParam_Config();
+      }
+    }
+  }
+
   if (++num >= 5)
   {
     num = 0;
@@ -654,6 +746,19 @@ void AFE_Handle(void)
     if(g_tBatPackCtrl.tEESpec.wDiagFltSet & (1<<eDiagBalance))
     {
       Blance_Cell();
+    }
+    else if (uiBalMaskFlags != 0 || uiBalMaskFlags_Prepared != 0)
+    {
+      /* 均衡被关闭时必须显式清掉已经开启的均衡位，否则 R103~R105 保持置位、
+         均衡 FET 一直导通；且 u2BalanceFlg 不归零会让 Shallow_Sleep 的
+         「均衡中不休眠」条件永久成立，板子再也睡不下去。 */
+      uiBalMaskFlags = 0;
+      uiBalMaskFlags_Prepared = 0;
+      Balance_Contrl(0);
+      g_tBatPackInfo.tCell.lstBlance[0] = 0;
+      g_tBatPackInfo.tCell.lstBlance[1] = 0;
+      g_tBatPackInfo.tCell.lstBlance[2] = 0;
+      g_tBatPackInfo.tBmDiagVal.tBits.u2BalanceFlg = 0;
     }
     Fet_Status();
   }

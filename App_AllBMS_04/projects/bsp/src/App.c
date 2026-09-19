@@ -7,6 +7,7 @@
 #include "app_proto_cmd.h"
 #include "app_proto_cmn.h"
 #include "app_uart.h"
+#include "ble.h"           /* BLE 模块声明 */
 #include "spi_flash.h"      /* OTA 暂存区已挪到外部 SPI Flash */
 #include "CrcCfg.h"         /* App_Crc16Calculate：升级帧 CRC 校验 */
 #if EN_4GCOMM
@@ -69,8 +70,8 @@
 #define TEMP_CELL_DIFF_LOWER_I        13
 #define TEMP_CELL_DIFF_UPPER_II       25
 #define TEMP_CELL_DIFF_LOWER_II       18     
-#define TEMP_CELL_DIFF_UPPER_III      30
-#define TEMP_CELL_DIFF_LOWER_III      23
+#define TEMP_CELL_DIFF_UPPER_III      0
+#define TEMP_CELL_DIFF_LOWER_III      0
 
 
 // 单体电压过高电压界限
@@ -89,13 +90,13 @@
 #define FELI_VOLT_CELL_LOW_UPPER_III		  2300
 #define FELI_VOLT_CELL_LOW_LOWER_III		  2400
 
-// 单体温差过大电压界限
+// 单体压差过大电压界限
 #define FELI_VOLT_CELL_DIFF_UPPER_I        300
 #define FELI_VOLT_CELL_DIFF_LOWER_I        250
 #define FELI_VOLT_CELL_DIFF_UPPER_II       400
 #define FELI_VOLT_CELL_DIFF_LOWER_II       350
-#define FELI_VOLT_CELL_DIFF_UPPER_III      500
-#define FELI_VOLT_CELL_DIFF_LOWER_III      450
+#define FELI_VOLT_CELL_DIFF_UPPER_III      0
+#define FELI_VOLT_CELL_DIFF_LOWER_III      0
 
 
 // 电池总电压过高电压界限
@@ -130,13 +131,13 @@
 #define NCM_VOLT_CELL_LOW_UPPER_III		  2800
 #define NCM_VOLT_CELL_LOW_LOWER_III		  2850
 
-// 单体温差过大电压界限
+// 单体压差过大电压界限
 #define NCM_VOLT_CELL_DIFF_UPPER_I        300
 #define NCM_VOLT_CELL_DIFF_LOWER_I        250
 #define NCM_VOLT_CELL_DIFF_UPPER_II       400
 #define NCM_VOLT_CELL_DIFF_LOWER_II       350
-#define NCM_VOLT_CELL_DIFF_UPPER_III      500
-#define NCM_VOLT_CELL_DIFF_LOWER_III      450
+#define NCM_VOLT_CELL_DIFF_UPPER_III      0
+#define NCM_VOLT_CELL_DIFF_LOWER_III      0
 
 
 // 电池总电压过高电压界限
@@ -156,19 +157,19 @@
 #define NCM_VOLT_BATT_LOW_LOWER_III		(28.5 )
 
 // 电池充电电流过大
-#define CURR_BATT_CHG_UPPER_I        ((float)0.55)
+#define CURR_BATT_CHG_UPPER_I        ((float)1.0)
 #define CURR_BATT_CHG_LOWER_I        ((float)0.5)
-#define CURR_BATT_CHG_UPPER_II       ((float)0.6)
+#define CURR_BATT_CHG_UPPER_II       ((float)1.4)
 #define CURR_BATT_CHG_LOWER_II       ((float)0.5)
-#define CURR_BATT_CHG_UPPER_III      ((float)1.87)
+#define CURR_BATT_CHG_UPPER_III      ((float)1.8)
 #define CURR_BATT_CHG_LOWER_III      ((float)0.5)
 
 // 电池放电电流过大
-#define CURR_BATT_DISCHG_UPPER_I  		((float)1.1)
+#define CURR_BATT_DISCHG_UPPER_I  		((float)2.2)
 #define CURR_BATT_DISCHG_LOWER_I  		((float)1.05)
-#define CURR_BATT_DISCHG_UPPER_II 		((float)1.2)
+#define CURR_BATT_DISCHG_UPPER_II 		((float)2.5)
 #define CURR_BATT_DISCHG_LOWER_II 		((float)1.05)
-#define CURR_BATT_DISCHG_UPPER_III		((float)1.87)
+#define CURR_BATT_DISCHG_UPPER_III		((float)3.0)
 #define CURR_BATT_DISCHG_LOWER_III		((float)1.05)
 
 
@@ -182,8 +183,8 @@
 #define SOC_BATT_LOW_LOWER_I        15
 #define SOC_BATT_LOW_UPPER_II       6
 #define SOC_BATT_LOW_LOWER_II       10
-#define SOC_BATT_LOW_UPPER_III      3
-#define SOC_BATT_LOW_LOWER_III      8
+#define SOC_BATT_LOW_UPPER_III      0
+#define SOC_BATT_LOW_LOWER_III      0
 
 
 
@@ -213,7 +214,12 @@ tBatPackInfo g_tBatPackInfo;
 tBatPackCtrl g_tBatPackCtrl;
 tDiagnosticMsg  g_tDiagnosticMsg;
 tFaultBitInfo g_tFaultBitInfo;
+/* Modbus 解析用的接收快照，485#1 / 485#2 / BLE / 4G 四条通道共用一份。
+   四个 Exec*MsgProcess 都是主循环里的定时任务，协作式调度、从不并发，
+   且快照在同一次调用内用完即弃，所以不需要每通道各开一份(每份 sizeof=536B)。 */
+static sUARTMsgType s_tSnap;
 tBleName g_tBleName;  
+tUniqueId g_tUniqueId;   /* 唯一ID：开机由 4G 模块 AT+DEVSET=? 查询填充，不落盘 */
 
 uint8_t g_byCurDriftCalibStatus = 0;
 float g_wBatCurDrift = 0.0f;
@@ -228,7 +234,7 @@ void App_Init(void)
     uint8_t l_byResult;
     tEERunParam l_tEERunParam;        
     tEESpecParam l_tEESpecParam;
-    tBleName l_tBleName;
+//    tBleName l_tBleName;   /* 蓝牙名不再从 EEPROM 读，见 App_Init 内说明 */
     const uint8_t c_CecuSoftVer[] = VERSION_PRODUCT;
     
     memset((uint8_t *)&g_tBatPackInfo, 0x00, sizeof(tBatPackInfo) / sizeof(uint8_t));
@@ -289,6 +295,7 @@ void App_Init(void)
         g_tBatPackCtrl.tEESpec.wBatVoltOffset = 4096;
         g_tBatPackCtrl.tEESpec.wCapVoltOffset = 4096;
         g_tBatPackCtrl.tEESpec.cbBlanceType = eLecuEquPassiVal;
+            g_tBatPackCtrl.tEESpec.wDiagFltSet |= (1u << eDiagBalance);   /* 与停止对称，否则停过就再也开不起来 */
         if(FeLi90Ah == g_tBatPackCtrl.tEESpec.byBatType )
         {
             g_tBatPackCtrl.tEESpec.wCellVolMax = FELI_SLEFCHEK_CELL_VOLTAGE_UPPER;
@@ -311,25 +318,35 @@ void App_Init(void)
         }    
         g_tBatPackCtrl.tEESpec.wPackChgMax = PACK_CHG_MAX_CUR;
         g_tBatPackCtrl.tEESpec.wPackDischgMax = PACK_DSG_MAX_CUR;
-        g_tBatPackCtrl.tEESpec.wDiagFltSet = 0xFFFF; 
-        
-        if(!EN_BLUCOMM)
-            g_tBatPackCtrl.tEESpec.wDiagFltSet &= ~(1<< eDiagBluComm); 
-        if(!EN_4GCOMM)
-            g_tBatPackCtrl.tEESpec.wDiagFltSet &= ~(1<< eDiag4GComm); 
+        /* 默认使能位：按新板实际具备的功能显式列出，不再用 0xFFFF 魔数
+           —— 0xFFFF 会把新板没有的 CAN(bit1)以及 4 个未定义高位(bit12~15)一并置上。
+           eDiagPowerCmd = 串数自动识别；eDiagCanComm 新板无 CAN 硬件，默认不使能。
+           ⚠ 枚举 eDiagFltBit 的位序不可改动：wDiagFltSet 存 EEPROM、wDiagVal 上报上位机。 */
+        g_tBatPackCtrl.tEESpec.wDiagFltSet =
+              (1u << eDiag485Comm)         /* 485#1 通信诊断 */
+            | (1u << eDiagHotComm)         /* 加热控制 */
+            | (1u << eDiagRamSpi)          /* 外部 SPI Flash 诊断 */
+            | (1u << eDiagEepromI2c)       /* EEPROM I2C 诊断 */
+            | (1u << eDiagPreChg)          /* 预充诊断 */
+            | (1u << eDiagRelayAdhesion)   /* 继电器粘连诊断 */
+            | (1u << eDiagPowerCmd)        /* 串数自动识别 */
+            | (1u << eDiagBalance)         /* 均衡 */
+            | (1u << eDiag485_2Comm);      /* 485#2 通信诊断(新板新增) */
+#if EN_BLUCOMM
+        g_tBatPackCtrl.tEESpec.wDiagFltSet |= (1u << eDiagBluComm);
+#endif
+#if EN_4GCOMM
+        g_tBatPackCtrl.tEESpec.wDiagFltSet |= (1u << eDiag4GComm);
+#endif
  
         
     }
-     l_byResult = byEEMemoryRead(EE_BLENAME_LEN, (uint8_t *)&l_tBleName, EE_BLENAME_LEN);            
-    if (Ok == l_byResult)
-    {
-        g_tBleName =l_tBleName;
-    
-    }
-    else
-    {
-        //memset(&g_tBleName,0,sizeof(g_tBleName));
-    }
+    /* 蓝牙名不从 EEPROM 读：AT24C02 地址链到规格参数已用到 246、只剩 9 字节，
+       EE_BLENAME_ADDR 落在器件之外，byEEMemoryRead 必然返回 ErrorAddressAlignment。
+       而名字本来也不需要存 —— get_bleinfo()(ble.c) 每次上电由 MCU UID 确定性派生并
+       直接写入 g_tBleName；命令表里 AT_CMD_NAME 是 Set 方向，模组是消费方不是来源。 */
+    /* 唯一ID 不落盘：开机清零，等 4G 握手阶段 AT+DEVSET=? 查询结果填入 */
+    memset(&g_tUniqueId, 0, sizeof(g_tUniqueId));
     memcpy(g_tBatPackCtrl.cPrdType,c_CecuSoftVer,ARRAY_SZ(g_tBatPackCtrl.cPrdType)<ARRAY_SZ(c_CecuSoftVer)?ARRAY_SZ(g_tBatPackCtrl.cPrdType):ARRAY_SZ(c_CecuSoftVer));
     g_tBatPackCtrl.dwPrdVer = VERSION_PROCESS;    
     
@@ -475,6 +492,54 @@ uint8_t FaultLevelInit(void)
    
     return l_byResult;
 
+}
+
+/* 按实际串数重算总压阈值。数据源是本文件私有的 VOLT_BATT_* 宏（与单体的 VOLT_CELL_* 是
+   两套独立数值），不再从 tCellVolt 推 —— 总压阈值与单体阈值就此解耦，但仍随自动识别的
+   串数自适应。由 DVC1124.c 的 BrokenDetect() 在串数确定后调用。 */
+void FaultLevel_BattVoltByCell(void)
+{
+    uint16_t wScale = (uint16_t)g_tBatPackCtrl.tEESpec.byLecuNum * g_tBatPackCtrl.tEESpec.byPackCell;
+
+    if (0u == wScale) { return; }   /* 串数未定，保持原值 */
+
+    if (g_tBatPackCtrl.tEESpec.byBatType == FeLi90Ah)
+    {
+        g_tFaultDataParam.tBattVolt[0].wUpperVal = FELI_VOLT_BATT_HIGH_UPPER_I * wScale;
+        g_tFaultDataParam.tBattVolt[0].wLowerVal = FELI_VOLT_BATT_HIGH_LOWER_I * wScale;
+        g_tFaultDataParam.tBattVolt[1].wUpperVal = FELI_VOLT_BATT_HIGH_UPPER_II * wScale;
+        g_tFaultDataParam.tBattVolt[1].wLowerVal = FELI_VOLT_BATT_HIGH_LOWER_II * wScale;
+        g_tFaultDataParam.tBattVolt[2].wUpperVal = FELI_VOLT_BATT_HIGH_UPPER_III * wScale;
+        g_tFaultDataParam.tBattVolt[2].wLowerVal = FELI_VOLT_BATT_HIGH_LOWER_III * wScale;
+        g_tFaultDataParam.tBattVolt[3].wUpperVal = FELI_VOLT_BATT_LOW_UPPER_I * wScale;
+        g_tFaultDataParam.tBattVolt[3].wLowerVal = FELI_VOLT_BATT_LOW_LOWER_I * wScale;
+        g_tFaultDataParam.tBattVolt[4].wUpperVal = FELI_VOLT_BATT_LOW_UPPER_II * wScale;
+        g_tFaultDataParam.tBattVolt[4].wLowerVal = FELI_VOLT_BATT_LOW_LOWER_II * wScale;
+        g_tFaultDataParam.tBattVolt[5].wUpperVal = FELI_VOLT_BATT_LOW_UPPER_III * wScale;
+        g_tFaultDataParam.tBattVolt[5].wLowerVal = FELI_VOLT_BATT_LOW_LOWER_III * wScale;
+    }
+    else
+    {
+        g_tFaultDataParam.tBattVolt[0].wUpperVal = NCM_VOLT_BATT_HIGH_UPPER_I * wScale;
+        g_tFaultDataParam.tBattVolt[0].wLowerVal = NCM_VOLT_BATT_HIGH_LOWER_I * wScale;
+        g_tFaultDataParam.tBattVolt[1].wUpperVal = NCM_VOLT_BATT_HIGH_UPPER_II * wScale;
+        g_tFaultDataParam.tBattVolt[1].wLowerVal = NCM_VOLT_BATT_HIGH_LOWER_II * wScale;
+        g_tFaultDataParam.tBattVolt[2].wUpperVal = NCM_VOLT_BATT_HIGH_UPPER_III * wScale;
+        g_tFaultDataParam.tBattVolt[2].wLowerVal = NCM_VOLT_BATT_HIGH_LOWER_III * wScale;
+        g_tFaultDataParam.tBattVolt[3].wUpperVal = NCM_VOLT_BATT_LOW_UPPER_I * wScale;
+        g_tFaultDataParam.tBattVolt[3].wLowerVal = NCM_VOLT_BATT_LOW_LOWER_I * wScale;
+        g_tFaultDataParam.tBattVolt[4].wUpperVal = NCM_VOLT_BATT_LOW_UPPER_II * wScale;
+        g_tFaultDataParam.tBattVolt[4].wLowerVal = NCM_VOLT_BATT_LOW_LOWER_II * wScale;
+        g_tFaultDataParam.tBattVolt[5].wUpperVal = NCM_VOLT_BATT_LOW_UPPER_III * wScale;
+        g_tFaultDataParam.tBattVolt[5].wLowerVal = NCM_VOLT_BATT_LOW_LOWER_III * wScale;
+    }
+
+    /* 总压过压3级的硬上限（既有安全钳位，不是与单体的耦合）：
+       24S 铁锂 37.5x24=900 会被钳到 876(87.6V, 折合 3.65V/cell)。要按宏值生效需调高 bms_config.h */
+    if (g_tFaultDataParam.tBattVolt[2].wUpperVal > MAX_VOLT_BATT_HIGH_UPPER)
+        g_tFaultDataParam.tBattVolt[2].wUpperVal = MAX_VOLT_BATT_HIGH_UPPER;
+    if (g_tFaultDataParam.tBattVolt[2].wLowerVal > MAX_VOLT_BATT_HIGH_LOWER)
+        g_tFaultDataParam.tBattVolt[2].wLowerVal = MAX_VOLT_BATT_HIGH_LOWER;
 }
 
 uint8_t FaultLevelOneKey(uint8_t byBatType)
@@ -808,6 +873,8 @@ void Modem_SendFrame(USART_Module *USARTx,uint8_t *u8TxBuff, uint16_t u16TxLengt
 
 bool updata_ble = false;
 uint64_t g_u64LastCommMs = 0;
+uint64_t g_u64Last4GRxMs = 0;   /* 4G 通道最后收帧时刻 */
+uint64_t g_u64LastLocalCommMs = 0;   /* 485/蓝牙最后一帧发给本机的有效帧时刻(浅休眠静置计时用，4G 不计) */
 
 void read_flash(uint32_t addr, uint8_t *buffer, uint32_t byte_count)
 {
@@ -1203,6 +1270,7 @@ void ExecDiagnoseCmd(void)
         {
             // 0x01:按预定值均衡；
             g_tBatPackCtrl.tEESpec.cbBlanceType = eLecuEquPreSet;
+            g_tBatPackCtrl.tEESpec.wDiagFltSet |= (1u << eDiagBalance);   /* 与停止对称，否则停过就再也开不起来 */
             g_tBatPackCtrl.tEESpec.wBalanceVolt = FELI_BMS_BALANCE_VOLT;
             g_tBatPackCtrl.tEESpec.wBalanceDiff = 50;
         }
@@ -1211,6 +1279,7 @@ void ExecDiagnoseCmd(void)
             // 0x02:按设定值被动均衡
             // 均衡电压设定，此时分辨率为0.001
             g_tBatPackCtrl.tEESpec.cbBlanceType = eLecuEquPassiVal;
+            g_tBatPackCtrl.tEESpec.wDiagFltSet |= (1u << eDiagBalance);   /* 与停止对称，否则停过就再也开不起来 */
             g_tBatPackCtrl.tEESpec.wBalanceVolt = l_tIn.wCalibrateVal;  
             g_tBatPackCtrl.tEESpec.wBalanceDiff = 50;            
         }
@@ -1219,21 +1288,24 @@ void ExecDiagnoseCmd(void)
             // 0x03:按设定值主动均衡
             // 均衡电压为单体最小电压，此时分辨率为0.001
             g_tBatPackCtrl.tEESpec.cbBlanceType = eLecuEquInitiVal;
+            g_tBatPackCtrl.tEESpec.wDiagFltSet |= (1u << eDiagBalance);   /* 与停止对称，否则停过就再也开不起来 */
             g_tBatPackCtrl.tEESpec.wBalanceVolt = g_tBatPackInfo.tCell.wVolMin; 
             g_tBatPackCtrl.tEESpec.wBalanceDiff = 50;
         }
-        else if(l_tIn.byEquCmd == 0)   
-        {              
-            // 0x00:停止均衡  
-//            g_tBatPackCtrl.tEESpec.cbBlanceType  = eLecuEquStop;
-//            g_tBatPackCtrl.tEESpec.wBalanceVolt = 0;
-//            g_tBatPackCtrl.tEESpec.wBalanceDiff = 0;
+        else if(l_tIn.byEquCmd == 0)
+        {
+            /* 0x00:停止均衡 —— 撤使能位，由 AFE_Handle 统一把已置位的均衡位清掉。
+               不能像原注释代码那样把 wBalanceVolt/wBalanceDiff 置 0：BalanceProcess 的
+               开启条件是 (wVolMax > wBalanceVolt) && (压差 >= wBalanceDiff)，置 0 会让
+               条件恒成立，反而把所有电芯的均衡全部打开。 */
+            g_tBatPackCtrl.tEESpec.cbBlanceType  = eLecuEquStop;
+            g_tBatPackCtrl.tEESpec.wDiagFltSet &= ~(1u << eDiagBalance);
         }
         else
         {
+            /* 未知命令按停止处理，同样只清使能位(理由同上) */
             g_tBatPackCtrl.tEESpec.cbBlanceType  = eLecuEquStop;
-            g_tBatPackCtrl.tEESpec.wBalanceVolt = 0;
-            g_tBatPackCtrl.tEESpec.wBalanceDiff = 0;
+            g_tBatPackCtrl.tEESpec.wDiagFltSet &= ~(1u << eDiagBalance);
         }
         
     }
@@ -1274,18 +1346,31 @@ void ExecMainMsgProcess(void)
 		is_end = recv_isOk(sRxMsg->rbuf, sRxMsg->r_index, g_tBatPackCtrl.tEESpec.byBmsId);
         if(is_end)
         {
+            /* 解析前把整帧拷进快照并立即释放接收缓冲。解析期间(含 byEEMemoryWrite 的
+               30~40ms 阻塞)ISR 仍在往 rbuf 追加 —— 原来直接在 rbuf 上解析会被新帧粘连，
+               结尾 memset 又用解析前的 r_index，把这期间收到的字节整段丢弃。 */
+            uint16_t l_wSnapLen;
+
+            __disable_irq();
+            l_wSnapLen = (sRxMsg->r_index > 0) ? (uint16_t)sRxMsg->r_index : 0;
+            if (l_wSnapLen > UART_RD_MAX_SIZE) l_wSnapLen = UART_RD_MAX_SIZE;
+            memcpy(s_tSnap.rbuf, sRxMsg->rbuf, l_wSnapLen);
+            sRxMsg->r_index = 0;          /* 立即释放，ISR 可从头接收下一帧 */
+            __enable_irq();
+            s_tSnap.r_index = (int16_t)l_wSnapLen;
+
 #if EN_BOOTLOADER
-            if (sRxMsg->r_index >= 18)
-                ExecEnterUpdate(USART485, sRxMsg);
+            if (s_tSnap.r_index >= 18)
+                ExecEnterUpdate(USART485, &s_tSnap);
 #endif
               
-            if (Ok == ExecModbusMasterProcess(USART485, sRxMsg))
+            if (Ok == ExecModbusMasterProcess(USART485, &s_tSnap))
             {
                 g_tBatPackInfo.tBmDiagVal.tBits.u1485CommFlg = 0;
              
             }
-        memset(sRxMsg->rbuf, 0, sRxMsg->r_index);	
-		sRxMsg->r_index = 0;
+            /* 原本这里还有一次 memset(rbuf,0,r_index)+r_index=0：快照已在临界区里
+               清零并释放了缓冲，从那一刻起 ISR 就可能收到下一帧的开头，再清一次会把它抹掉。 */
         }
 
     }
@@ -1297,11 +1382,19 @@ void ExecBleMsgProcess(void)
    static uint64_t s_tsBleOk = 0;   /* 连接态下最后一帧有效数据的时刻 */
    sUARTMsgType* sRxMsg = &g_sBleRtxMsg;
 
-   /* 蓝牙通信诊断(仅连接态计时)：未连接或 eDiagBluComm 禁用时持续刷基准并清故障，
-      避免平时无人连蓝牙被误判为通信故障；连接中久无有效帧才置 u1BluCommFlg。
-      原实现只清不置，该标志恒为 0。 */
-   if ((app_cmn_env.conn_stat != AT_STAT_CONN)
-       || !(g_tBatPackCtrl.tEESpec.wDiagFltSet & (1u << eDiagBluComm)))
+   /* 蓝牙通信诊断：
+           1) eDiagBluComm 禁用                    -> 持续刷基准并清故障
+           2) 未连接(含开机握手没走完)              -> 不告警：刷基准并清故障
+           3) 连接中 BLU_COMM_TIMEOUT_MS 无有效帧   -> 置 u1BluCommFlg
+         按需求「没有连接蓝牙，通信不告警」：原来 BLE 握手没走完(g_bBleInitOk=false，cfg_ble() 2 秒超时)
+         就每拍置故障、不管有没有连接，平时没人连蓝牙也一直报。现在未连接一律不告警；
+         握手是否成功仍可在调试器里看 g_bBleInitOk。 */
+   if (!(g_tBatPackCtrl.tEESpec.wDiagFltSet & (1u << eDiagBluComm)))
+   {
+       s_tsBleOk = GetTick_ms();
+       g_tBatPackInfo.tBmDiagVal.tBits.u1BluCommFlg = 0;
+   }
+   else if (app_cmn_env.conn_stat != AT_STAT_CONN)
    {
        s_tsBleOk = GetTick_ms();
        g_tBatPackInfo.tBmDiagVal.tBits.u1BluCommFlg = 0;
@@ -1322,18 +1415,31 @@ void ExecBleMsgProcess(void)
 		is_end = recv_isOk(sRxMsg->rbuf, sRxMsg->r_index, g_tBatPackCtrl.tEESpec.byBmsId);
        if(is_end)
        {
+            /* 解析前把整帧拷进快照并立即释放接收缓冲。解析期间(含 byEEMemoryWrite 的
+               30~40ms 阻塞)ISR 仍在往 rbuf 追加 —— 原来直接在 rbuf 上解析会被新帧粘连，
+               结尾 memset 又用解析前的 r_index，把这期间收到的字节整段丢弃。 */
+            uint16_t l_wSnapLen;
+
+            __disable_irq();
+            l_wSnapLen = (sRxMsg->r_index > 0) ? (uint16_t)sRxMsg->r_index : 0;
+            if (l_wSnapLen > UART_RD_MAX_SIZE) l_wSnapLen = UART_RD_MAX_SIZE;
+            memcpy(s_tSnap.rbuf, sRxMsg->rbuf, l_wSnapLen);
+            sRxMsg->r_index = 0;          /* 立即释放，ISR 可从头接收下一帧 */
+            __enable_irq();
+            s_tSnap.r_index = (int16_t)l_wSnapLen;
+
 #if EN_BOOTLOADER
-           if (sRxMsg->r_index >= 18)
-               ExecEnterUpdate(USARTy,sRxMsg);
+           if (s_tSnap.r_index >= 18)
+               ExecEnterUpdate(USARTy,&s_tSnap);
 #endif
              
-           if (Ok == ExecModbusMasterProcess(USARTy,sRxMsg))
+           if (Ok == ExecModbusMasterProcess(USARTy,&s_tSnap))
            {        
                g_tBatPackInfo.tBmDiagVal.tBits.u1BluCommFlg = 0;
                s_tsBleOk = GetTick_ms();   /* 好帧刷新蓝牙通信基准 */
            }
-             	memset(sRxMsg->rbuf, 0, sRxMsg->r_index);	
-				sRxMsg->r_index = 0;
+            /* 原本这里还有一次 memset(rbuf,0,r_index)+r_index=0：快照已在临界区里
+               清零并释放了缓冲，从那一刻起 ISR 就可能收到下一帧的开头，再清一次会把它抹掉。 */
        }
    }
    
@@ -1359,17 +1465,30 @@ void ExecUartMsgProcess(void)
 		is_end = recv_isOk(sRxMsg->rbuf, sRxMsg->r_index, g_tBatPackCtrl.tEESpec.byBmsId);
         if(is_end)
         {
+            /* 解析前把整帧拷进快照并立即释放接收缓冲。解析期间(含 byEEMemoryWrite 的
+               30~40ms 阻塞)ISR 仍在往 rbuf 追加 —— 原来直接在 rbuf 上解析会被新帧粘连，
+               结尾 memset 又用解析前的 r_index，把这期间收到的字节整段丢弃。 */
+            uint16_t l_wSnapLen;
+
+            __disable_irq();
+            l_wSnapLen = (sRxMsg->r_index > 0) ? (uint16_t)sRxMsg->r_index : 0;
+            if (l_wSnapLen > UART_RD_MAX_SIZE) l_wSnapLen = UART_RD_MAX_SIZE;
+            memcpy(s_tSnap.rbuf, sRxMsg->rbuf, l_wSnapLen);
+            sRxMsg->r_index = 0;          /* 立即释放，ISR 可从头接收下一帧 */
+            __enable_irq();
+            s_tSnap.r_index = (int16_t)l_wSnapLen;
+
  #if EN_BOOTLOADER
-            if (sRxMsg->r_index >= 18)
-                ExecEnterUpdate(UART, sRxMsg);
+            if (s_tSnap.r_index >= 18)
+                ExecEnterUpdate(UART, &s_tSnap);
 #endif
-            if (Ok == ExecModbusMasterProcess(UART, sRxMsg))
+            if (Ok == ExecModbusMasterProcess(UART, &s_tSnap))
             {
                 g_tBatPackInfo.tBmDiagVal.tBits.u1485_2CommFlg = 0;   /* 485#2 独立诊断位，原实现误清 485#1 的位 */
              
             }
-        memset(sRxMsg->rbuf, 0, sRxMsg->r_index);	
-		sRxMsg->r_index = 0;
+            /* 原本这里还有一次 memset(rbuf,0,r_index)+r_index=0：快照已在临界区里
+               清零并释放了缓冲，从那一刻起 ISR 就可能收到下一帧的开头，再清一次会把它抹掉。 */
         }
 
     }
@@ -1393,10 +1512,19 @@ void Exec4GMsgProcess(void)
    else if (GetTick_ms() - s_ts4GOk > G4_COMM_TIMEOUT_MS)
        g_tBatPackInfo.tBmDiagVal.tBits.u14GCommFlg = 1;
 
+   /* 只有进入透传后收到的字节才是 Modbus 数据。
+      G4_QUERY_ID 期间(取唯一ID 的 +++ / AT+DEVSET=? / AT+TS=1)与 G4_WAIT_READY 期间
+      (模块开机横幅)收到的都是 AT 文本，必须留给 Comm4G 状态机自己解析 ——
+      否则本函数会在 20~70ms 内(字节超时 Need_ms=20 + 本任务 50ms 周期)
+      把它当成"一帧收完"直接 memset 掉，表现就是"发了 +++ 却收不到 OK"。
+      诊断计时在上面已经走过，不受此处提前返回影响。 */
+   if (!Comm4G_IsPassthru()) return;
+
    if (sRxMsg->r_index == 0) LogMemorySendPoll(USART1);   /* 空闲拍推进日志分批发送(4G) */
    if (sRxMsg->r_index > 0)
    {
        g_u64LastCommMs = GetTick_ms();
+       g_u64Last4GRxMs = GetTick_ms();   /* 深休眠心跳窗口用：只记 4G 通道 */
        bool is_end = false;
        if (sRxMsg->Timeout_ms == 0)
            is_end = true;
@@ -1404,18 +1532,31 @@ void Exec4GMsgProcess(void)
            is_end = recv_isOk(sRxMsg->rbuf, sRxMsg->r_index, g_tBatPackCtrl.tEESpec.byBmsId);
        if (is_end)
        {
+            /* 解析前把整帧拷进快照并立即释放接收缓冲。解析期间(含 byEEMemoryWrite 的
+               30~40ms 阻塞)ISR 仍在往 rbuf 追加 —— 原来直接在 rbuf 上解析会被新帧粘连，
+               结尾 memset 又用解析前的 r_index，把这期间收到的字节整段丢弃。 */
+            uint16_t l_wSnapLen;
+
+            __disable_irq();
+            l_wSnapLen = (sRxMsg->r_index > 0) ? (uint16_t)sRxMsg->r_index : 0;
+            if (l_wSnapLen > UART_RD_MAX_SIZE) l_wSnapLen = UART_RD_MAX_SIZE;
+            memcpy(s_tSnap.rbuf, sRxMsg->rbuf, l_wSnapLen);
+            sRxMsg->r_index = 0;          /* 立即释放，ISR 可从头接收下一帧 */
+            __enable_irq();
+            s_tSnap.r_index = (int16_t)l_wSnapLen;
+
 #if EN_BOOTLOADER
            /* 4G 远程 OTA：与 485/BLE 同一套升级帧协议 */
-           if (sRxMsg->r_index >= 18)
-               ExecEnterUpdate(USART1, sRxMsg);
+           if (s_tSnap.r_index >= 18)
+               ExecEnterUpdate(USART1, &s_tSnap);
 #endif
-           if (Ok == ExecModbusMasterProcess(USART1, sRxMsg))
+           if (Ok == ExecModbusMasterProcess(USART1, &s_tSnap))
            {
                g_tBatPackInfo.tBmDiagVal.tBits.u14GCommFlg = 0;
                s_ts4GOk = GetTick_ms();   /* 好帧刷新 4G 通信基准 */
            }
-           memset(sRxMsg->rbuf, 0, sRxMsg->r_index);
-           sRxMsg->r_index = 0;
+            /* 原本这里还有一次 memset(rbuf,0,r_index)+r_index=0：快照已在临界区里
+               清零并释放了缓冲，从那一刻起 ISR 就可能收到下一帧的开头，再清一次会把它抹掉。 */
        }
    }
 }
@@ -1423,9 +1564,19 @@ void Exec4GMsgProcess(void)
 
 
 /* BMS history log: record every 30 seconds */
+extern bool g_bSocRestored;   /* Soc.c：SOC 已完成开机恢复(本文件未包含 Soc.h) */
+
 void ExecLogBmStRecord(void)
 {
     tLogBmStItem sItem;
+
+    /* SOC 完成开机恢复前不记录(参照 App_BleBMS_01)：开机头几十秒 wSocShow 还是 0 或 EE_RUN 旧值，
+       若写成历史日志的「最后一条」，下次开机又会被当作最新值恢复回来。
+       g_bSocRestored 在 SOC_Init() 的 eSocEE 步置位。 */
+    if (!g_bSocRestored)
+    {
+        return;
+    }
 
     memset((uint8_t *)&sItem, 0xFF, sizeof(sItem));
     sItem.dwUtcTime      = DATE_DateToUtc(g_tBatPackCtrl.tEERun.tRunTime);
@@ -1443,6 +1594,59 @@ void ExecLogBmStRecord(void)
     sItem.byRsv01[0]     = g_tDiagnosticMsg.tLecu.uUpload.byByte;
 
     LOG_BmsStItemWrite(&sItem);
+}
+
+extern void     AFE_Iicinit(void);           /* DVC1124.c */
+extern bool     AFEParam_Config(void);       /* Protection.c */
+extern void     SetFactor(uint16_t wBatCapacity);   /* Soc.c */
+extern uint16_t BatCapacityCacl(void);       /* Soc.c */
+extern uint8_t  SOC_LoadOcvTable(void);      /* Soc.c */
+extern float    g_fRefSoc;                   /* Soc.c */
+extern float    g_fShowSoc;                  /* Soc.c */
+
+/* 写参数后让新参数生效，替代原来的整机软件复位。
+   原来写完参数 NVIC_SystemReset() 整机重启，靠开机流程把参数重新灌一遍；现在不复位，只补做
+   「开机才会做」的那几件事：
+     故障参数 / 规格参数：AFE 重启后必须紧跟 AFEParam_Config()，把产品参数(串数掩码、过压/欠压、
+       短路、放电过流、充电过流)写回 AFE，与开机 AFE_Iicinit() → AFEParam_Config() 同序。
+       只重启不写回，AFE 会按预置阈值做硬件保护，比写参数之前更危险。
+     规格参数另外两件：SOC 积分因子按新的容量/并联数/循环寿命重算；OCV 表按新的电池类型重装。
+     运行参数：tEERun 里的 SOC 同步到实时值，并立即记一条历史日志 —— 开机优先按历史日志恢复 SOC，
+       不记的话下次复位又会被旧日志盖回去。
+   其余参数(从机地址、电流/电压校准、均衡、温度路数、软件保护阈值、诊断开关、串数采集)运行时
+   实时读取，写入即生效。
+   ⚠ AFE_Iicinit() 会让 AFE 按预置值复位，MOS 可能短暂断开，直到 MosCtrl() 重新打开(与原来整机复位
+   时相同)；若不希望输出抖动，可只调 AFEParam_Config()，新阈值同样生效。 */
+void Param_ApplyAfterWrite(uint8_t bySect)
+{
+    switch (bySect)
+    {
+    case PARAM_SECT_FAULT:
+    case PARAM_SECT_SPEC:
+        AFE_Iicinit();            /* AFE 重启(内含约 303ms 阻塞) */
+        (void)AFEParam_Config();  /* 产品参数写回 AFE */
+        if (PARAM_SECT_SPEC == bySect)
+        {
+            SetFactor(BatCapacityCacl());
+            (void)SOC_LoadOcvTable();
+        }
+        break;
+
+    case PARAM_SECT_RUN:
+        if ((g_tBatPackCtrl.tEERun.wSocRef  >= 0) && (g_tBatPackCtrl.tEERun.wSocRef  <= 10000) &&
+            (g_tBatPackCtrl.tEERun.wSocShow >= 0) && (g_tBatPackCtrl.tEERun.wSocShow <= 10000))
+        {
+            g_tBatPackInfo.wSocRef  = (uint16_t)g_tBatPackCtrl.tEERun.wSocRef;
+            g_tBatPackInfo.wSocShow = (uint16_t)g_tBatPackCtrl.tEERun.wSocShow;
+            g_fRefSoc  = g_tBatPackInfo.wSocRef;
+            g_fShowSoc = g_tBatPackInfo.wSocShow;
+            ExecLogBmStRecord();      /* 立即落一条历史日志，复位后按它恢复 */
+        }
+        break;
+
+    default:
+        break;
+    }
 }
 
 /* Alarm log: record when fault bits change */

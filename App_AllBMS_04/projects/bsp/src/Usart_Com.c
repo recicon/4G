@@ -209,7 +209,6 @@ void USART485_IRQHandler(void)
 
 
 
-extern volatile bool g_bWakeUart;
 
 void UART_IRQHandler(void)
 {
@@ -218,7 +217,6 @@ void UART_IRQHandler(void)
 
     if (USART_GetIntStatus(UART, USART_INT_RXDNE) != RESET)
     {
-        g_bWakeUart = true;
         // 读取接收到的数据
         received_data = (uint8_t)USART_ReceiveData(UART);
         if (g_sUartRtxMsg.r_index  < UART_RD_MAX_SIZE)

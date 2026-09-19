@@ -52,7 +52,12 @@ void at_send_question(uint8_t cmd_idx)
 {
     app_pullup_wakeup_io();
     
-    while(!app_get_stauts_io());
+    /* STATUS(PC8) 在本封装无键合焊盘，读数不确定；原为无超时死等，会把整机挂死。
+       改为有界忙等：超时就继续往下发，最坏是这条 AT 失败，而不是产品变砖。 */
+    {
+        uint32_t l_dwGuard = 200000u;
+        while(!app_get_stauts_io() && --l_dwGuard) { ; }
+    }
     
     app_cmn_env.cur_cmd = cmd_idx;
     uint16_t fillin_pos = 0;
@@ -82,7 +87,12 @@ void at_send_cmd(uint8_t cmd_idx, char * cmd_data, uint16_t cmd_data_len)
 {
     app_pullup_wakeup_io();
     
-    while(!app_get_stauts_io());
+    /* STATUS(PC8) 在本封装无键合焊盘，读数不确定；原为无超时死等，会把整机挂死。
+       改为有界忙等：超时就继续往下发，最坏是这条 AT 失败，而不是产品变砖。 */
+    {
+        uint32_t l_dwGuard = 200000u;
+        while(!app_get_stauts_io() && --l_dwGuard) { ; }
+    }
     
     app_cmn_env.cur_cmd = cmd_idx;
     uint16_t fillin_pos = 0;

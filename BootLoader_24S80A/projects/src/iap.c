@@ -110,13 +110,14 @@ static void IAP_ResetConfig(void);
 #define UARTTxRxm_PORT    GPIOA
 #define UARTTxRxm_PIN     GPIO_PIN_15   
 /* ===== 新板 24S80A 电源控制脚 =====
- * PC3  = 进入深度休眠(高=断 12V/5V/3.3V 外围域；MCU 始终供电，不会关机)
- *        boot 必须置低，否则外围掉电、读不到挂在 3.3V 域上的 SPI Flash
+ * PC3  = 主电源自锁(实测：高=维持自锁，12V 及其派生的 5V/外围3V3 保持供电；
+ *        低=释放自锁，外围掉电)。MCU 的 3V3 独立供电，此脚不会关掉 MCU。
+ *        boot 必须置高，否则外围掉电、读不到挂在 3.3V 域上的 SPI Flash
  * PA1  = 5V 轨使能 (高有效)   PC15 = 3V3 轨使能 (低有效)
  *        复位后 GPIO 浮空，boot 必须显式驱动，否则 SPI Flash 可能没电
- * 注: 有效电平沿用 App/02 约定，需上板实测复核 */
-#define DEEP_SLP_PORT  GPIOC
-#define DEEP_SLP_PIN   GPIO_PIN_3
+ * 注: 三路有效电平均已上板实测确认 */
+#define PWR_LATCH_PORT GPIOC
+#define PWR_LATCH_PIN  GPIO_PIN_3
 #define M5V_CTRL_PORT  GPIOA
 #define M5V_CTRL_PIN   GPIO_PIN_1
 #define M3V3_CTRL_PORT GPIOC
@@ -504,9 +505,11 @@ void read_flash(uint32_t addr, uint8_t *buffer, uint32_t byte_count)
  ******************************************************************************/
 void IAP_Init(void)
 {
-    /* PC3 置低 = 不进入深度休眠，保证 12V/5V/3.3V 外围域不被切断 */
-    PortInit(DEEP_SLP_PORT, DEEP_SLP_PIN, GPIO_Mode_Out_PP);
-    GPIO_ResetBits(DEEP_SLP_PORT, DEEP_SLP_PIN);
+    /* PC3 置高 = 维持主电源自锁，保证 12V/5V/3.3V 外围域不被切断。
+       先写 ODR 再切输出：PortInit 切推挽时 ODR 复位值为 0，若先切输出会在 PC3 上
+       打出一个低电平毛刺，等于对自锁电路发一次释放脉冲。 */
+    GPIO_SetBits(PWR_LATCH_PORT, PWR_LATCH_PIN);
+    PortInit(PWR_LATCH_PORT, PWR_LATCH_PIN, GPIO_Mode_Out_PP);
     /* 显式使能外围轨：5V 先起，延时后再起 3V3(与 App Port_Config 同序)，
        SPI Flash 挂在 3.3V 域，不供电则读不到 OTA 镜像 */
     PortInit(M5V_CTRL_PORT, M5V_CTRL_PIN, GPIO_Mode_Out_PP);

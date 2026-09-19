@@ -141,6 +141,7 @@ static en_result_t SUNSPEC_ReadHoldingRegister(USART_Module* USART, uint8_t bySl
     uint16_t wSendLen,wSendAddr;    
     uint16_t i;
     uint8_t l_bySendBuf[N_READ_DATA_LEN + 3];
+    bool l_bIdTouched = false;   /* 本帧是否读到了唯一ID(用于惰性触发 AT 查询) */
     
    if(wAddr < ADDR_WRITE_REGISTER_OFFSET)
     {
@@ -208,6 +209,7 @@ static en_result_t SUNSPEC_ReadHoldingRegister(USART_Module* USART, uint8_t bySl
         l_bySendBuf[wSendLen++] = wReadLen << 1;  
        
         wAddr -= WRITE_HOLDING_START;
+        l_bIdTouched = false;
         for(i=0;i< (wReadLen<<1);i++)
         {
             wSendAddr = wAddr * 2 + i;          
@@ -238,6 +240,16 @@ static en_result_t SUNSPEC_ReadHoldingRegister(USART_Module* USART, uint8_t bySl
                                 wSendAddr -= sizeof(tEESpecParam); 
                                  if(wSendAddr < sizeof(tBleName))
                                      l_bySendBuf[wSendLen++] = *((uint8_t *)&g_tBleName + wSendAddr);
+                                 else
+                                 {
+                                     /* 唯一ID(只读)：由 4G 模块 AT+DEVSET=? 查询获得 */
+                                     wSendAddr -= sizeof(tBleName);
+                                     if(wSendAddr < sizeof(tUniqueId))
+                                     {
+                                         l_bySendBuf[wSendLen++] = *((uint8_t *)&g_tUniqueId + wSendAddr);
+                                         l_bIdTouched = true;
+                                     }
+                                 }
                            }
                         //    else
                         //    {
@@ -257,11 +269,46 @@ static en_result_t SUNSPEC_ReadHoldingRegister(USART_Module* USART, uint8_t bySl
             }                
         } 
     }
+#if EN_4GCOMM
+    /* 唯一ID 惰性取值:本帧读到了唯一ID 就触发一次后台 AT 查询(不占开机时间)。
+       本帧仍用当前值应答 —— AT 序列约 4s，不可能在同步的 Modbus 应答里现查现回，
+       故首次读返回全 0，约 5s 后再读即可取到。函数内部有"已取到/未就绪/节流"三重判断。 */
+    if (l_bIdTouched) Comm4G_RequestUniqueId();
+#else
+    (void)l_bIdTouched;   /* 未使能 4G 时无处可查，避免 "set but never used" 警告 */
+#endif
     return SCI_GeneralSendParamOut(USART, l_bySendBuf,wSendLen);     
 }
+/* 规格参数值域校验。bComplete = 本次写正好写到结构末尾(也就是要落盘的那一次)。
+   上位机可能分几次写不同字段，中间态出现 max<min 是正常的，所以关联关系只在落盘那次查；
+   而会立刻造成越界/除零/走错分支的那几项，任何一次写都要查。 */
+static bool SpecParamValid(const tEESpecParam *p, bool bComplete)
+{
+    if ((p->byPackCell < N_PACK_CELL_MIN) || (p->byPackCell > N_PACK_CELL))
+        return false;                   /* 串数决定 AFE 屏蔽位和各处数组下标 */
+    if (p->byPackTemp > N_PACK_TEMP_MAX)
+        return false;                   /* 温度点数用作数组上界 */
+    if (0u == p->wBatCapacity)
+        return false;                   /* SOC/SOH/循环次数都拿它做除数 */
+    if ((p->byBatType != BAT_TYPE_FELI) && (p->byBatType != BAT_TYPE_NCM))
+        return false;                   /* 越界会让 FaultLevelOneKey 落到错误分支 */
+    if ((0u == p->byBmsId) || (p->byBmsId > 247u))
+        return false;                   /* 0 是广播、248~255 保留，写进去设备就再也叫不应 */
+
+    if (bComplete)
+    {
+        if (p->wCellVolMax <= p->wCellVolMin)
+            return false;               /* 反序会让过压/欠压保护恒触发或恒不触发 */
+        if (p->byCellTempMax <= p->byCellTempMin)
+            return false;
+    }
+    return true;
+}
+
 static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8_t bySlaveAddr, uint16_t wAddr, uint16_t wData)
 {
     uint8_t l_bySendBuf[6],l_byResult = Error;
+    uint8_t l_bySect = PARAM_SECT_NONE;   /* 本次写的是哪个结构体，写完据此让新参数生效 */
     uint16_t wSendLen,wWriteAddr;
 
     if (wAddr < ADDR_WRITE_REGISTER_OFFSET)
@@ -270,7 +317,7 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
     }
     wAddr -= ADDR_WRITE_REGISTER_OFFSET; 
     
-    if ((wAddr + 0) > REG_HOLDING_END)
+    if ((wAddr + 0) > WRITE_HOLDING_END)   /* 原误用读区上界 REG_HOLDING_END，可越界写 */
     {
         return ErrorAddressAlignment;
     }
@@ -278,8 +325,9 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
     wSendLen = 0;
     l_bySendBuf[wSendLen++] = bySlaveAddr;   
     l_bySendBuf[wSendLen++] = CMD_WRITE_SINGLE_REG;    
-    l_bySendBuf[wSendLen++] = (uint8_t)((wAddr  + ADDR_REGISTER_OFFSET) >> 8);
-    l_bySendBuf[wSendLen++] = (uint8_t)(wAddr  + ADDR_REGISTER_OFFSET);
+    /* 原用读区基址 ADDR_REGISTER_OFFSET，回显地址恒偏 -0x1000；FC10 早已是写区基址 */
+    l_bySendBuf[wSendLen++] = (uint8_t)((wAddr  + ADDR_WRITE_REGISTER_OFFSET) >> 8);
+    l_bySendBuf[wSendLen++] = (uint8_t)(wAddr  + ADDR_WRITE_REGISTER_OFFSET);
 
 
     wWriteAddr = wAddr*2;
@@ -306,6 +354,7 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
             if(wWriteAddr<sizeof(tFaultDataParam))
             {
                 memcpy(((uint8_t *)&g_tFaultDataParam) + wWriteAddr, &wData, 2);
+                l_bySect = PARAM_SECT_FAULT;
                 
                 wData = *((uint16_t *)&g_tFaultDataParam + (wWriteAddr>>1));
                 if(wWriteAddr + 2 == sizeof(tFaultDataParam))
@@ -317,6 +366,7 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
                 if(wWriteAddr<sizeof(tEERunParam)) 
                 {
                    memcpy(((uint8_t *)&g_tBatPackCtrl.tEERun) + wWriteAddr, &wData, 2);
+                   l_bySect = PARAM_SECT_RUN;
                    wData = *((uint16_t *)&g_tBatPackCtrl.tEERun + (wWriteAddr>>1));
                    if(wWriteAddr + 2 == sizeof(tEERunParam))
                         l_byResult = byEEMemoryWrite(EE_RUN_ADDR, (uint8_t *)&g_tBatPackCtrl.tEERun, sizeof(tEERunParam) / sizeof(uint8_t));
@@ -327,7 +377,15 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
                     if(wWriteAddr < sizeof(tEESpecParam)) 
                     {
                          uint8_t byBatType=g_tBatPackCtrl.tEESpec.byBatType;  
-                         memcpy(((uint8_t *)&g_tBatPackCtrl.tEESpec) + wWriteAddr, &wData, 2);
+                         {
+                            tEESpecParam l_tSpecTry = g_tBatPackCtrl.tEESpec;
+                            bool l_bComplete = (wWriteAddr + 2 == sizeof(tEESpecParam)) ? true : false;
+                            memcpy(((uint8_t *)&l_tSpecTry) + wWriteAddr, &wData, 2);
+                            l_bySect = PARAM_SECT_SPEC;
+                            if (!SpecParamValid(&l_tSpecTry, l_bComplete))
+                                return ErrorInvalidParameter;
+                            g_tBatPackCtrl.tEESpec = l_tSpecTry;
+                         }
                          wData = *((uint16_t *)&g_tBatPackCtrl.tEESpec + (wWriteAddr>>1)) = wData;                                             
                         if(byBatType!=g_tBatPackCtrl.tEESpec.byBatType)//电池类型变化
                         {
@@ -339,13 +397,10 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
                      else
                     {
                          wWriteAddr -= sizeof(tEESpecParam);
-                        if(wWriteAddr < sizeof(tBleName)) 
-                        {
-                             memcpy(((uint8_t *)&g_tBleName) + wWriteAddr, &wData, 2);
-                             wData = *((uint16_t *)&g_tBleName + (wWriteAddr>>1)) = wData;
-                            if(wWriteAddr + 2 == sizeof(tBleName))
-                               l_byResult = byEEMemoryWrite(EE_BLENAME_END_ADDR, (uint8_t *)&g_tBleName, sizeof(tBleName) / sizeof(uint8_t));
-                        }
+                        /* 蓝牙名与唯一ID 均为只读：明确拒绝，而不是静默丢弃。
+                           (原实现还把蓝牙名写到了 EE_BLENAME_END_ADDR —— 错误地址，随本次删除一并消失) */
+                        if(wWriteAddr < sizeof(tBleName) + sizeof(tUniqueId))
+                            return ErrorInvalidParameter;
                       
                     }
                   
@@ -360,7 +415,7 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
    if(Ok== SCI_GeneralSendParamOut(USART, l_bySendBuf,wSendLen)&&Ok ==l_byResult)
     {
          Delay_ms(20); 
-         NVIC_SystemReset();  //软件复位MCU
+         Param_ApplyAfterWrite(l_bySect);   /* 写参数后不整机复位：按写入的结构体让新参数生效，见 App.c */
     }
    return Ok;
 }
@@ -368,6 +423,7 @@ static en_result_t SUNSPEC_WriteHoldingRegisterSingle(USART_Module* USART, uint8
 static en_result_t  SUNSPEC_WriteHoldingRegisterMulti(USART_Module* USART, uint8_t bySlaveAddr, uint16_t wAddr, uint16_t wWriteLen, uint8_t *ptrData)
 {
     uint8_t l_bySendBuf[N_READ_DATA_LEN],l_byResult = Error;
+    uint8_t l_bySect = PARAM_SECT_NONE;   /* 本次写的是哪个结构体，写完据此让新参数生效 */
     uint16_t wSendLen,wWriteAddr;
     
 
@@ -409,6 +465,7 @@ static en_result_t  SUNSPEC_WriteHoldingRegisterMulti(USART_Module* USART, uint8
             {
                 if (wWriteAddr + (wWriteLen << 1) > sizeof(tFaultDataParam)) return ErrorInvalidParameter;   /* A2 */
                 memcpy(((uint8_t *)&g_tFaultDataParam) + wWriteAddr,ptrData, wWriteLen << 1);      
+                l_bySect = PARAM_SECT_FAULT;
                 if(wWriteAddr + (wWriteLen << 1) == sizeof(tFaultDataParam))
                     l_byResult = byEEMemoryWrite(EE_FAULT_LEVEL_PARAM_START_ADDR, (uint8_t *)&g_tFaultDataParam, sizeof(tFaultDataParam) / sizeof(uint8_t));
             }
@@ -419,8 +476,9 @@ static en_result_t  SUNSPEC_WriteHoldingRegisterMulti(USART_Module* USART, uint8
                 {
                    if (wWriteAddr + (wWriteLen << 1) > sizeof(tEERunParam)) return ErrorInvalidParameter;   /* A2 */
                    memcpy(((uint8_t *)&g_tBatPackCtrl.tEERun) + wWriteAddr,ptrData, wWriteLen << 1);
+                   l_bySect = PARAM_SECT_RUN;
                    if(wWriteAddr + (wWriteLen << 1) == sizeof(tEERunParam))
-                        byEEMemoryWrite(EE_RUN_ADDR, (uint8_t *)&g_tBatPackCtrl.tEERun, sizeof(tEERunParam) / sizeof(uint8_t));
+                        l_byResult = byEEMemoryWrite(EE_RUN_ADDR, (uint8_t *)&g_tBatPackCtrl.tEERun, sizeof(tEERunParam) / sizeof(uint8_t));   /* 原未赋值：写后处理从不执行 */
                 }
                 else
                 {
@@ -429,7 +487,17 @@ static en_result_t  SUNSPEC_WriteHoldingRegisterMulti(USART_Module* USART, uint8
                     {
                         uint8_t byBatType=g_tBatPackCtrl.tEESpec.byBatType;                        
                         if (wWriteAddr + (wWriteLen << 1) > sizeof(tEESpecParam)) return ErrorInvalidParameter;   /* A2 */
-                        memcpy(((uint8_t *)&g_tBatPackCtrl.tEESpec) + wWriteAddr,ptrData, wWriteLen << 1);
+                        {
+                            tEESpecParam l_tSpecTry = g_tBatPackCtrl.tEESpec;
+                            bool l_bComplete = (wWriteAddr + (wWriteLen << 1) == sizeof(tEESpecParam)) ? true : false;
+                            /* 先在副本上改，校验通过才提交：非法值一旦进了活参数，
+                               别的结构存盘时也会顺手把它固化下来，必须挡在写入之前。 */
+                            memcpy(((uint8_t *)&l_tSpecTry) + wWriteAddr, ptrData, wWriteLen << 1);
+                            l_bySect = PARAM_SECT_SPEC;
+                            if (!SpecParamValid(&l_tSpecTry, l_bComplete))
+                                return ErrorInvalidParameter;
+                            g_tBatPackCtrl.tEESpec = l_tSpecTry;
+                        }
                         if(byBatType!=g_tBatPackCtrl.tEESpec.byBatType)//电池类型变化
                         {
                            FaultLevelOneKey(g_tBatPackCtrl.tEESpec.byBatType); 
@@ -440,13 +508,9 @@ static en_result_t  SUNSPEC_WriteHoldingRegisterMulti(USART_Module* USART, uint8
                     else
                     {
                           wWriteAddr -= sizeof(tEESpecParam);
-                          if(wWriteAddr<sizeof(tBleName))  
-                          {
-                            if (wWriteAddr + (wWriteLen << 1) > sizeof(tBleName)) return ErrorInvalidParameter;   /* A2 */
-                            memcpy(((uint8_t *)&g_tBleName) + wWriteAddr,ptrData, wWriteLen << 1);
-                            if(wWriteAddr + (wWriteLen << 1) == sizeof(tBleName))
-                                l_byResult = byEEMemoryWrite(EE_BLENAME_ADDR, (uint8_t *)&g_tBleName, sizeof(tBleName) / sizeof(uint8_t));
-                         }
+                          /* 蓝牙名与唯一ID 均为只读：明确拒绝 */
+                          if(wWriteAddr < sizeof(tBleName) + sizeof(tUniqueId))
+                              return ErrorInvalidParameter;
                     }
                     
                 }
@@ -467,7 +531,7 @@ static en_result_t  SUNSPEC_WriteHoldingRegisterMulti(USART_Module* USART, uint8
     if(Ok ==SCI_GeneralSendParamOut(USART, l_bySendBuf,wSendLen)&&l_byResult == Ok)
     {
          Delay_ms(20); 
-         NVIC_SystemReset();  //软件复位MCU
+         Param_ApplyAfterWrite(l_bySect);   /* 写参数后不整机复位：按写入的结构体让新参数生效，见 App.c */
     }
     return Ok;
 }
@@ -476,7 +540,7 @@ en_result_t ExecModbusMasterProcess(USART_Module* USART, sUARTMsgType* sRxMsg)
 {
     uint16_t  l_wRecivCrc,l_wCrc;
     uint16_t l_wAddress, l_wDataLen;  
-    en_result_t l_byResult;
+    en_result_t l_byResult = ErrorInvalidParameter;   /* 原未初始化：未实现的功能码走完返回栈垃圾 */
   
     if (sRxMsg->r_index < 4)
     {
@@ -497,6 +561,15 @@ en_result_t ExecModbusMasterProcess(USART_Module* USART, sUARTMsgType* sRxMsg)
     l_wCrc= App_Crc16Calculate((uint8_t*)sRxMsg->rbuf,sRxMsg->r_index - 2);
     if(l_wRecivCrc!=l_wCrc)
         return Error;
+    /* 发给本机、校验通过的帧才算一次有效通信：485 / 蓝牙据此让浅休眠重新计时(见 Port.c Shallow_Sleep)。
+       4G 通道不计 —— 按需求 4G 唤醒通信完成后继续休眠。乱码和发给其他从机的帧在上面已被挡掉，
+       所以 4G 唤醒时 485 收发器上电产生的杂波不会把回睡窗口误打断。 */
+#if EN_4GCOMM
+    if (USART != USART1)
+#endif
+    {
+        g_u64LastLocalCommMs = GetTick_ms();
+    }
     l_wAddress = ((uint16_t)sRxMsg->rbuf[2] << 8) | (uint16_t)sRxMsg->rbuf[3];
     l_wDataLen = ((uint16_t)sRxMsg->rbuf[4] << 8) | (uint16_t)sRxMsg->rbuf[5];
      switch(sRxMsg->rbuf[1])

@@ -565,6 +565,41 @@ static uint8_t LogReadByIndex(tLogRingCtrl *pRing, uint16_t wMaxCount, uint16_t 
 uint8_t LOG_BmsStItemReadByIndex(uint16_t wIdx, tLogBmStItem *pItem)
     { return LogReadByIndex(&g_tBmsLogRing, FLASH_BMS_LOG_COUNT, wIdx, (uint8_t *)pItem); }
 
+/* 读取 BMS 历史日志的最后一条有效记录，供开机恢复 SOC(参照 App_BleBMS_01 的同名接口)。
+   Flash_MemoryInit() 已由 LogAreaScan() 扫出写指针，最后一条就在 dwCurWrAddr - LOG_ITEM_SIZE；
+   这里按 LogAreaScan() 同一口径复核标记与 CRC(CRC16 覆盖字节 0~29，低字节存在 30)。
+   SpiFlash_Read() 恒返回 1、报不出读错误，Flash 异常只能靠标记和 CRC 挡住。
+   返回 1 = 取到有效记录；0 = 日志为空或校验失败。只读，不擦写 Flash。
+   ⚠ 已知局限：回绕后若恰在写指针停在扇区边界时复位，LogAreaScan() 会把后面上一圈的记录一并扫入，
+     写指针与这里取到的「最后一条」都会偏到旧记录上(App_BleBMS_01 回绕是整区擦除，无此问题)。 */
+uint8_t LOG_BmsStGetLatest(tLogBmStItem *pItem)
+{
+    uint8_t  aBuf[LOG_ITEM_SIZE];
+    uint16_t wCalcCrc, wStoredCrc;
+
+    if (((void *)0 == pItem) ||
+        (g_tBmsLogRing.dwCurWrAddr < (g_tBmsLogRing.dwBaseAddr + LOG_ITEM_SIZE)) ||
+        (g_tBmsLogRing.dwCurWrAddr > (g_tBmsLogRing.dwEndAddr + 1u)))
+    {
+        return 0;
+    }
+
+    LogFlashRead(g_tBmsLogRing.dwCurWrAddr - LOG_ITEM_SIZE, aBuf, LOG_ITEM_SIZE);
+    if (LOG_MARKER_VALID != aBuf[29])
+    {
+        return 0;
+    }
+    wCalcCrc   = App_Crc16Calculate(aBuf, LOG_ITEM_SIZE - 2);
+    wStoredCrc = ((uint16_t)aBuf[LOG_ITEM_SIZE - 1] << 8) | aBuf[LOG_ITEM_SIZE - 2];
+    if (wCalcCrc != wStoredCrc)
+    {
+        return 0;
+    }
+
+    memcpy((uint8_t *)pItem, aBuf, LOG_ITEM_SIZE);
+    return 1;
+}
+
 uint8_t LOG_ErrStItemWrite(tLogErrStItem *pItem)
 {
     pItem->wCrc16 = 0;

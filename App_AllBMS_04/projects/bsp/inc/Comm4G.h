@@ -22,7 +22,9 @@
 void    Comm4G_Init(void);                                 /* 上电初始化 + 走上电时序 */
 void    Comm4G_Loop(void);                                 /* 主循环每拍推进上电时序 */
 void    Comm4G_SocketSend(const uint8_t *buf, uint16_t len);/* 启动 TXDE 中断发 */
+uint8_t Comm4G_IsPassthru(void);                           /* 是否已进入透传(AT 交互期间为假) */
 uint8_t Comm4G_IsOnline(void);                             /* 模块是否已就绪(供休眠判据) */
+void    Comm4G_RequestUniqueId(void);                      /* Modbus 读到唯一ID 时调用:触发一次后台 AT 查询 */
 void    Comm4G_SleepDisable(void);                         /* 休眠前:断4G电源 + 停 USART1 */
 void    Comm4G_SleepRestore(void);                         /* 唤醒后:重上电 */
 

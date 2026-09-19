@@ -377,4 +377,14 @@ typedef struct
     uint16_t wCrc;
 } tBleName;
 
+/* 唯一ID(序列号):开机时由 4G 模块 AT+DEVSET=? 查询获得，只驻留 RAM，不存 EEPROM。
+   Modbus 只读(写入被 ExecModbusMasterProcess 拒绝)。
+   wCrc 保留仅为与 App_BleBMS_01 的寄存器布局保持一致；本工程不落盘，恒为 0。 */
+#define MAX_UNIQUE_ID       40
+
+typedef struct {
+    char szUniqueId[MAX_UNIQUE_ID];
+    uint16_t wCrc;
+} tUniqueId;
+
 #endif /* __USERDEF_H__ */

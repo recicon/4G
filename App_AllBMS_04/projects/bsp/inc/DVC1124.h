@@ -334,6 +334,7 @@ static const unsigned char DVC1124_PresetConfigRegData_R81To121[]={
 void AFE_Iicinit(void);
 void DVC1124_Sleep(void);
 void DVC1124_WakeUp(void);
+void DVC1124_WakeRestore(void);   /* 休眠唤醒专用：总线唤醒电平 + 重配 + 测量稳定延时 */
 void DVC1124_Offmos(void);
 void CleanError(void);
 bool DVC1124_InitRegs(void);

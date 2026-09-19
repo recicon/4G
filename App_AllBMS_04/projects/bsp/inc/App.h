@@ -230,8 +230,11 @@ extern tBatPackCtrl g_tBatPackCtrl;
 extern tDiagnosticMsg  g_tDiagnosticMsg;
 extern tFaultBitInfo g_tFaultBitInfo;
 extern tBleName g_tBleName;
+extern tUniqueId g_tUniqueId;   /* 唯一ID：4G AT 查询获得，RAM 驻留，Modbus 只读 */
 extern bool updata_ble;
 extern uint64_t g_u64LastCommMs;
+extern uint64_t g_u64Last4GRxMs;   /* 4G 通道最后收帧时刻，供深休眠心跳的上报窗口判据用 */
+extern uint64_t g_u64LastLocalCommMs;   /* 485/蓝牙最后一帧有效通信时刻：浅休眠静置计时用(4G 不计) */
 extern uint8_t g_byCurDriftCalibStatus;
 extern float g_wBatCurDrift;
 void CurDriftCalib_Process(void);
@@ -241,6 +244,7 @@ void App_Init(void);
 
 uint8_t FaultLevelInit(void);
 uint8_t FaultLevelOneKey(uint8_t byBatType);
+void FaultLevel_BattVoltByCell(void);   /* 按实际串数重算总压阈值(独立于单体阈值) */
 void ExecMainMsgProcess(void);
 void ExecBleMsgProcess(void);
 #if EN_4GCOMM
@@ -249,6 +253,12 @@ void Exec4GMsgProcess(void);
 void ExecUartMsgProcess(void);
 void ExecDiagnoseCmd(void);
 void ExecLogBmStRecord(void);
+/* 写参数后按写入的结构体让新参数生效(替代原来的整机软件复位)，见 App.c Param_ApplyAfterWrite() */
+#define PARAM_SECT_NONE    0u
+#define PARAM_SECT_FAULT   1u   /* g_tFaultDataParam：故障等级参数 */
+#define PARAM_SECT_RUN     2u   /* g_tBatPackCtrl.tEERun：运行参数(SOC、循环次数等) */
+#define PARAM_SECT_SPEC    3u   /* g_tBatPackCtrl.tEESpec：规格参数(串数、容量、电池类型、过流等) */
+void Param_ApplyAfterWrite(uint8_t bySect);
 void ExecLogErrStRecord(void);
 uint16_t Cal_CRC16(uint8_t * p_data, uint16_t offset, uint32_t size);
 #endif

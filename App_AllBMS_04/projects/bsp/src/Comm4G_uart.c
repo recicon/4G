@@ -77,11 +77,16 @@ void Comm4G_UartTxStart(void)
 }
 
 /* USART1 中断:RXDNE 直写 rbuf + 刷 Timeout;TXDE 逐字节发 wbuf;TXC 收尾。全双工,无 DE。 */
+/* USART1 累计收字节数。仅供 Comm4G 状态机判断模块开机横幅是否已结束 —— 
+   横幅期间该值快速增长，模块说完话就停住，据此提前进入透传而不必死等固定秒数。 */
+volatile uint32_t g_dw4GRxCnt = 0;
+
 void USART1_IRQHandler(void)
 {
     if (USART_GetIntStatus(G4U_USART, USART_INT_RXDNE) != RESET)
     {
         uint8_t d = (uint8_t)USART_ReceiveData(G4U_USART);   /* 读 DAT 清 RXDNE */
+        g_dw4GRxCnt++;
         if (g_s4GRtxMsg.r_index < UART_RD_MAX_SIZE)
         {
             g_s4GRtxMsg.rbuf[g_s4GRtxMsg.r_index++] = d;

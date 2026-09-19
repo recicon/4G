@@ -1,5 +1,7 @@
 #include "Temperature.h"
-uint16_t Rpu = 0; 
+uint16_t Rpu = 10000;   /* AFE 内部上拉标称值：F1RT 复位默认 0x80 → 6800+128*25=10000Ω。
+                           原为 0 —— 万一 Read_NFRT() 首次就读失败，GP_res 会直接归零，
+                           落进 DVC1124_Calc_BatTemp() 的无效码分支。先给标称值兜底。 */
 tDiagnoseSample g_tDiagnoseSample;
 
 const uint32_t NTC_10K3950_RTable1[N_PT100_TABLE_MAX] = 
@@ -70,9 +72,14 @@ u32 calculate_temperature(uint32_t resistance) {
 	* @注	
 */
 void Read_NFRT (void){
-DVC1124_ReadRegs(AFE_ADDR_R(126),1);
-Rpu=g_AfeRegs.R126.F1RT*25+6800;//欧姆
-
+  /* F1RT 是 FUSE1 里的出厂电阻修调值，复位默认 0x80。读失败、或读到 0(熔丝尚未装载)
+     时保留上一次的 Rpu —— 别把它打成 6800Ω。Rpu 一错不会报任何故障，只会让所有温度
+     一起偏(实测偏 10℃)，比读不到值更难发现。 */
+  if (!DVC1124_ReadRegs(AFE_ADDR_R(126), 1))
+    return;
+  if (0 == g_AfeRegs.R126.F1RT)
+    return;
+  Rpu = g_AfeRegs.R126.F1RT * 25 + 6800;   //欧姆
 }
 
 bool HSFM_Control(bool mode){
@@ -124,8 +131,18 @@ V1P8t=V1P8*0.1;//V1P8 * _lsbVCELL *1000 单位mv
 
 VGPt=GPn_T*0.1;//VGP1 * _lsbVCELL *1000 单位mv
 
-GP_res=(VGPt/V1P8t*Rpu)/(1-VGPt/V1P8t);//热敏电阻计算值 
-Tp_Value = calculate_temperature(GP_res);
+/* 原式无分母与范围校验 —— V1P8t 为 0 会除零，VGPt>=V1P8t 会让 (1-比值) 为 0 或负，
+   产生 inf/NaN/负阻值再传给形参为 uint32_t 的换算函数，得到不确定温度。 */
+if (V1P8t <= 0.0f || VGPt <= 0.0f || VGPt >= V1P8t)
+{
+    return 255.0f;   /* 无效温度码，与 calculate_temperature 越界返回值一致 */
+}
+GP_res=(VGPt/V1P8t*Rpu)/(1-VGPt/V1P8t);//热敏电阻计算值
+if (GP_res <= 0.0f || GP_res > 4294967000.0f)
+{
+    return 255.0f;
+}
+Tp_Value = calculate_temperature((uint32_t)GP_res);
 return Tp_Value;
 }
 
@@ -150,10 +167,12 @@ void ADC_GPIO_Configuration(void)
 
     GPIO_InitStruct(&GPIO_InitStructure);
     /* 新板 24S80A 模拟输入：
-       GPIOA: PA2/PA3 = 新增 2 路温度(补 AFE 采样不足)、PA4=MNTC3、PA5=MNTC4、PA6=ETsAi
+       GPIOA: PA4=MNTC3、PA5=MNTC4、PA6=ETsAi
        GPIOB: PB1 = TRegAi 温度基准
-       ⚠ 勿把 PB0(加热检测) / PA7(AFE GP3 中断) 配成模拟 */
-    GPIO_InitStructure.Pin       = GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6;
+       ⚠ PA2(AFE_MCUIO 点火脚) / PA3(FSEN) 是控制输出，绝不可配成模拟 ——
+         曾误当作"新增 2 路温度"配成模拟输入，导致 AFE 永不上电、I2C 全程不应答。
+       ⚠ 也勿把 PB0(加热检测) / PA7(AFE GP3 中断) 配成模拟 */
+    GPIO_InitStructure.Pin       = GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6;
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Analog;
     GPIO_InitPeripheral(GPIOA, &GPIO_InitStructure);
 
@@ -161,6 +180,9 @@ void ADC_GPIO_Configuration(void)
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Analog;
     GPIO_InitPeripheral(GPIOB, &GPIO_InitStructure);
 }
+
+/* ADC_Initial() 里两处忙等的上限(循环次数)。108MHz 下约零点几秒量级，远大于正常的就绪/校准耗时。 */
+#define ADC_INIT_WAIT_LOOPS   2000000UL
 
 void ADC_Initial(void)
 {
@@ -176,14 +198,21 @@ void ADC_Initial(void)
   ADC_InitStructure.ChsNumber = 1;
   ADC_Init(ADC, &ADC_InitStructure);
   ADC_Enable(ADC, ENABLE);
-  /* Check ADC Ready */
-  while (ADC_GetFlagStatusNew(ADC, ADC_FLAG_RDY) == RESET)
-    ;
-  /* Start ADC1 calibration */
-  ADC_StartCalibration(ADC);
-  /* Check the end of ADC1 calibration */
-  while (ADC_GetCalibrationStatus(ADC))
-    ;
+  /* 两处忙等都加上限：STOP2 唤醒后会重跑本函数，万一 ADC 起不来，无上限的 while 会把整机卡死，
+     而 TPL5010 中断照常喂狗、看门狗永不复位，外表就是「叫不醒」。超时后照常往下走，
+     温度采样自有无效值处理。正常上电路径就绪很快，行为不变。 */
+  {
+    uint32_t l_dwWait = ADC_INIT_WAIT_LOOPS;
+    /* Check ADC Ready */
+    while ((ADC_GetFlagStatusNew(ADC, ADC_FLAG_RDY) == RESET) && (0u != --l_dwWait))
+      ;
+    /* Start ADC1 calibration */
+    ADC_StartCalibration(ADC);
+    /* Check the end of ADC1 calibration */
+    l_dwWait = ADC_INIT_WAIT_LOOPS;
+    while (ADC_GetCalibrationStatus(ADC) && (0u != --l_dwWait))
+      ;
+  }
 }
 
 uint16_t MA_Filter(tag_maf *maf,uint16_t input)
@@ -263,7 +292,19 @@ uint16_t ADC_GetData(uint8_t ADC_Channel)
     ADC_ConfigRegularChannel(ADC, ADC_Channel, 1, ADC_SAMP_TIME_55CYCLES5);
     /* Start ADC Software Conversion */
     ADC_EnableSoftwareStartConv(ADC,ENABLE);
-    while(ADC_GetFlagStatus(ADC,ADC_FLAG_ENDC)==0){
+    /* 原为死等：ADC 不完成(时钟/通道配置异常)会把主循环整个卡死。
+       超时返回 0xFFFF 作哨兵 —— ADC 是 12 位，正常值不可能到 0xFFFF。 */
+    {
+        uint32_t l_dwTimer = 0;
+        while (ADC_GetFlagStatus(ADC, ADC_FLAG_ENDC) == 0)
+        {
+            if (++l_dwTimer > 0xFFFFFu)
+            {
+                ADC_ClearFlag(ADC, ADC_FLAG_ENDC);
+                ADC_ClearFlag(ADC, ADC_FLAG_STR);
+                return 0xFFFFu;
+            }
+        }
     }
     ADC_ClearFlag(ADC,ADC_FLAG_ENDC);
     ADC_ClearFlag(ADC,ADC_FLAG_STR);
@@ -277,33 +318,39 @@ void Mos_Temper(void)
   static tag_maf ETSAi = {{0}, TSFLT_CNT, 0};
   static tag_maf ENTC3 = {{0}, TSFLT_CNT, 0};
   static tag_maf ENTC4 = {{0}, TSFLT_CNT, 0};
-  static tag_maf ENTC5 = {{0}, TSFLT_CNT, 0};   /* 新增：PA3 */
-  static tag_maf ENTC6 = {{0}, TSFLT_CNT, 0};   /* 新增：PA2 */
-  uint16_t voltage[6] = {0};
+  uint16_t voltage[4] = {0};
   int8_t  i8tmp  = 0;
   uint32_t u32tmp = 0;
-	uint16_t ntc3,ntc4,ntc5,ntc6;
+	uint16_t ntc3,ntc4;
 
   /* ⚠ N32 的 ADC 通道号比引脚号偏移 1(ADC_CH_1_PA0 起)，勿按 STM32 习惯推算 */
   voltage[0] = ADC_GetData(ADC_CH_10_PB1);   /* TRegAi 温度基准  PB1 */
 	voltage[1] = ADC_GetData(ADC_CH_7_PA6);    /* ETsAi  外部温度  PA6 */
 	voltage[2] = ADC_GetData(ADC_CH_5_PA4);    /* MNTC3            PA4 */
 	voltage[3] = ADC_GetData(ADC_CH_6_PA5);    /* MNTC4            PA5 */
-	voltage[4] = ADC_GetData(ADC_CH_4_PA3);    /* 新增温度#1       PA3 */
-	voltage[5] = ADC_GetData(ADC_CH_3_PA2);    /* 新增温度#2       PA2 */
+
+	/* ADC 超时(ADC_GetData 返回 0xFFFF)：TRegAi 是所有 NTC 换算的电压基准，
+	   它或 ETsAi 无效则整组不可算。0xFF 是既有的无效温度约定，ProtectWait 会据此进保护。 */
+	if ((0xFFFFu == voltage[0]) || (0xFFFFu == voltage[1]))
+	{
+		g_tBatPackInfo.byTemp1 = 0xFF;
+		return;
+	}
 
 
 	g_tDiagnoseSample.wTRegAi = MA_Filter(&sMafTsReg, voltage[0]);
 	g_tDiagnoseSample.wETsAi = MA_Filter(&ETSAi, voltage[1]);
 	ntc3 = MA_Filter(&ENTC3, voltage[2]);
 	ntc4 = MA_Filter(&ENTC4, voltage[3]);
-	ntc5 = MA_Filter(&ENTC5, voltage[4]);
-	ntc6 = MA_Filter(&ENTC6, voltage[5]);
 
 	i8tmp = CAL_ResConvert(TEMP_UPRES, (g_tDiagnoseSample.wTRegAi << 1), g_tDiagnoseSample.wETsAi, &u32tmp);
 	if (0 == i8tmp)
 	{
 		g_tBatPackInfo.byTemp1 = calculate_temperature(u32tmp);
+	}
+	else
+	{
+		g_tBatPackInfo.byTemp1 = 0xFF;   /* 阻值换算失败(开路/短路)同样置无效 */
 	}
 
 	if (g_tBatPackCtrl.tEESpec.byPackTemp > 2)
@@ -319,23 +366,6 @@ void Mos_Temper(void)
 			if (0 == i8tmp)
 			{
 				g_tBatPackInfo.tCell.byTemp[3] = calculate_temperature(u32tmp);
-			}
-		}
-		/* 新板新增 2 路 MCU 侧温度采样(PA3/PA2)，补充 AFE 采样点不足 */
-		if (g_tBatPackCtrl.tEESpec.byPackTemp > 4)
-		{
-			i8tmp = CAL_ResConvert(TEMP_UPRES, (g_tDiagnoseSample.wTRegAi << 1), ntc5, &u32tmp);
-			if (0 == i8tmp)
-			{
-				g_tBatPackInfo.tCell.byTemp[4] = calculate_temperature(u32tmp);
-			}
-		}
-		if (g_tBatPackCtrl.tEESpec.byPackTemp > 5)
-		{
-			i8tmp = CAL_ResConvert(TEMP_UPRES, (g_tDiagnoseSample.wTRegAi << 1), ntc6, &u32tmp);
-			if (0 == i8tmp)
-			{
-				g_tBatPackInfo.tCell.byTemp[5] = calculate_temperature(u32tmp);
 			}
 		}
 	}
@@ -366,7 +396,10 @@ void Temperature_Handle(void)
      Mos_Temper(); //mos温度
 		     //计算最大最小温度
       g_tBatPackInfo.tCell.byTempMin = g_tBatPackInfo.tCell.byTempMax = g_tBatPackInfo.tCell.byTemp[0]; // 初始化
-      for (tempIndex =  g_tBatPackCtrl.tEESpec.byPackTemp - 1; tempIndex >= 0; tempIndex--)
+      /* byPackTemp 可经 Modbus 写成任意值，byTemp[] 只有 N_PACK_TEMP_MAX 项 */
+      for (tempIndex = ((g_tBatPackCtrl.tEESpec.byPackTemp < N_PACK_TEMP_MAX)
+                        ? g_tBatPackCtrl.tEESpec.byPackTemp : N_PACK_TEMP_MAX) - 1;
+           tempIndex >= 0; tempIndex--)
       {
         Tempdata = g_tBatPackInfo.tCell.byTemp[tempIndex];
         if (Tempdata > g_tBatPackInfo.tCell.byTempMax)

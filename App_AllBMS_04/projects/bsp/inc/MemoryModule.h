@@ -112,13 +112,22 @@ typedef struct
 #define EE_SPECIAL_END_ADDR         (EE_RUN_END_ADDR + EE_SPECIAL_LEN)    
 
  //电池SOP
- #define EE_SOV_LEN                  (sizeof(tOcvSocTable) / sizeof (uint8_t))
+ /* OCV-SOC 标定表【本板不落盘，长度记 0】。
+    AT24C02 只有 256 字节(0x20~0xFF)，到规格参数段已用到 246、只剩 9 字节，
+    而 tOcvSocTable 是 206 字节 —— 放不下。原先按 sizeof 展开会让本段排到 246~452，
+    整段落在器件之外，byEEMemoryRead 恒返回 ErrorAddressAlignment，表现为静默失效。
+    现改为显式约定：OCV 表不持久化，Soc.c 恒用内置常量表 c_szOcvFeli/c_szOcvNcm。
+    (与上面 EE_PT100_LEN 同一处理方式。日后换更大 EEPROM 再改回 sizeof。) */
+ #define EE_SOV_LEN                  (0u)
  #define EE_SOV_ADDR                 (EE_SPECIAL_END_ADDR + 0)       
  #define EE_SOV_END_ADDR             (EE_SPECIAL_END_ADDR + EE_SOV_LEN)     
  //温度表
- #define EE_PT100_LEN                (sizeof(tPT100RTable) / sizeof (uint8_t))
+ /* 04 已移除 PT100 表(UserDef.h 里没有 tPT100RTable)，本段在本板不存在，长度记 0。
+    保留段名只为不打断 EE_SOV_END_ADDR → EE_BLENAME_ADDR 的地址链；
+    若日后重新引入 PT100，把这里改回 sizeof(tPT100RTable) 即可，其余不用动。 */
+ #define EE_PT100_LEN                (0u)
  #define EE_PT100_ADDR               (EE_SOV_END_ADDR + 0)       
- #define EE_PT100_END_ADDR           (EE_SOV_END_ADDR + EE_SOV_LEN)     
+ #define EE_PT100_END_ADDR           (EE_SOV_END_ADDR + EE_PT100_LEN)     
 
  //蓝牙名称
  #define EE_BLENAME_LEN                (sizeof(tBleName) / sizeof (uint8_t))
@@ -211,6 +220,7 @@ void     Flash_MemoryInit(void);
 uint8_t  LOG_BmsStItemWrite(tLogBmStItem *pItem);
 uint32_t LOG_BmsStItemCount(void);
 uint8_t  LOG_BmsStItemReadByIndex(uint16_t wIdx, tLogBmStItem *pItem);
+uint8_t  LOG_BmsStGetLatest(tLogBmStItem *pItem);   /* 1=取到最后一条有效记录，供开机恢复 SOC */
 uint8_t  LOG_ErrStItemWrite(tLogErrStItem *pItem);
 uint32_t LOG_ErrStItemCount(void);
 uint8_t  LOG_ErrStItemReadByIndex(uint16_t wIdx, tLogErrStItem *pItem);

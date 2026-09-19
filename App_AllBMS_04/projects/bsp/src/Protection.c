@@ -15,8 +15,14 @@ uint16_t	usUTDRDelayCnt = 0;     //放电低温恢复延时计时
 uint16_t	usOTDDelayCnt = 0;     //放电高温保护延时计时
 uint16_t	usOTDRDelayCnt = 0;     //放电高温恢复延时计时
 
-uint16_t	usOCC1DelayCnt = 0;			// OCC1延时计数
-uint16_t	usOCD1DelayCnt = 0;			// OCD1延时计数
+uint16_t	usVDiffDelayCnt = 0;     //压差3级保护延时计时
+uint16_t	usVDiffRDelayCnt = 0;     //压差3级恢复延时计时
+
+uint16_t	usOCCDelayCnt[N_OC_LEVEL] = {0};	// 充电过流 1/2/3 级触发延时计数
+uint16_t	usOCDDelayCnt[N_OC_LEVEL] = {0};	// 放电过流 1/2/3 级触发延时计数
+/* 三级反时限跳闸拍数:阈值越高跳得越快。下标 0/1/2 = 保护 1/2/3 级 */
+static const uint16_t c_wOccTripCnt[N_OC_LEVEL] = { OCC_L1_DELAY_CNT, OCC_L2_DELAY_CNT, OCC_L3_DELAY_CNT };
+static const uint16_t c_wOcdTripCnt[N_OC_LEVEL] = { OCD_L1_DELAY_CNT, OCD_L2_DELAY_CNT, OCD_L3_DELAY_CNT };
 uint16_t	usOCC1RDelayCnt = 0;			// OCC1恢复延时计数
 uint16_t	usOCD1RDelayCnt = 0;			// OCD1恢复延时计数
 uint16_t	usOCC2RDelayCnt = 0;			// OCC2恢复延时计数
@@ -28,6 +34,7 @@ static ScdRecoveryState g_eScdState = SCD_STATE_IDLE;
 static uint64_t g_u64ScdTimer = 0;
 static uint8_t  g_byScdRetryCount = 0;
 bool g_bScdRecoveryActive = false;
+bool g_bMosReady = false;   /* 首次有效采样完成前不得开通路，见 Protection_handle 末尾 */
 
 /* 统一三级电压框架状态(文件级) */
 static bool s_bChgL2       = false;   // 充电2级(容量参考):cell 达 tCellVolt[1]
@@ -425,7 +432,7 @@ bool CHG_FETControl(u8 mode){
 	if(mode==2)
 	g_AfeRegs.R84.CBDM=0;
 
-	/* 新板：MCU 侧充电总使能(PC7)与 AFE R81.CHGC 串联。
+	/* 新板：MCU 侧充电总使能(PC4)与 AFE R81.CHGC 串联。
 	 * 关断：先撤 MCU 使能再关 AFE —— 最快进入安全态，不依赖 I2C 事务成功。
 	 * 开通：先配好 AFE 再给 MCU 使能 —— 避免 AFE 状态未定就放行电流。
 	 * FET_Close_BFCO(=2) 是"关闭但允许续流时自动开启"，故仍保持 MCU 使能。 */
@@ -515,7 +522,25 @@ void Fet_Status(void)
 
 void MosCtrl(void)
 {
-	if(eBmDiag==g_tBatPackInfo.eCtrlMode) return;
+	if(eBmDiag==g_tBatPackInfo.eCtrlMode)
+	{
+		/* 诊断模式不自动恢复(设计如此)，但硬件保护优先 —— AFE 硬件已报故障时
+		   不再维持强制导通，把控制权交还硬件。只关断、不重开，故不破坏语义。 */
+		if (g_AfeRegs.R0.bitmap.SCD  || g_AfeRegs.R0.bitmap.OCD2 || g_AfeRegs.R0.bitmap.OCC2
+		 || g_AfeRegs.R0.bitmap.COV  || g_AfeRegs.R0.bitmap.CUV)
+		{
+			if (dsg) { dsg = 0; DSG_FETControl(FET_Close); }
+			if (chg) { chg = 0; CHG_FETControl(FET_Close); }
+		}
+		return;
+	}
+	if (!g_bMosReady)      /* 首次有效采样完成前一律不开通路 */
+	{
+		if (chg)  { chg = 0;  CHG_FETControl(FET_Close); }
+		if (dsg)  { dsg = 0;  DSG_FETControl(FET_Close); }
+		if (pdsg) { pdsg = 0; PDSG_FETControl(false); }
+		return;
+	}
 	if(eBmPowerOff==g_tBatPackInfo.eCtrlMode)
   {
     CHG_FETControl(FET_Close);
@@ -527,7 +552,7 @@ void MosCtrl(void)
   static uint64_t pdsg_time = 0;
   if (!g_bScdRecoveryActive)
   {
-  if ((pro_flg.tBits.ShortFlg || pro_flg.tBits.Uv_Flg || pro_flg.tBits.Ocd1_Flg || pro_flg.tBits.Ocd2_Flg  || pro_flg.tBits.Utd_Flg || pro_flg.tBits.Otd_Flg
+  if ((pro_flg.tBits.ShortFlg || g_tBatPackInfo.tBmDiagVal.tBits.u1AfeCommFlg || pro_flg.tBits.Uv_Flg || pro_flg.tBits.Ocd1_Flg || pro_flg.tBits.Ocd2_Flg  || pro_flg.tBits.Utd_Flg || pro_flg.tBits.Otd_Flg || pro_flg.tBits.DiffV_Flg
   || (waitpro &(0x01 << waitpro_temp)) || (waitpro & (0x01 << waitpro_Vol)))&&!bCHGING)
   {
     if (dsg)
@@ -566,7 +591,7 @@ void MosCtrl(void)
     }
   }
  }
-  if ((pro_flg.tBits.Ov_Flg || s_bReChgInhibit|| pro_flg.tBits.Occ1_Flg || pro_flg.tBits.Utc_Flg 
+  if ((pro_flg.tBits.Ov_Flg || s_bReChgInhibit|| pro_flg.tBits.Occ1_Flg || g_tBatPackInfo.tBmDiagVal.tBits.u1AfeCommFlg || pro_flg.tBits.Occ2_Flg || pro_flg.tBits.DiffV_Flg || pro_flg.tBits.Utc_Flg 
   || pro_flg.tBits.Otc_Flg || (waitpro &(0x01 << waitpro_temp)) || (waitpro & (0x01 << waitpro_Vol)))&&!bDSGING)
   {
     if (chg)
@@ -602,6 +627,36 @@ static void VGrd_Latch(bool *pbLatch, uint8_t *pbyCnt, bool bCond, uint8_t byTri
 	}
 }
 
+/* 分级告警锁存：每项两档，各自独立去抖 */
+typedef struct { bool bL1, bL2; uint8_t byC1, byC2; } tAlmLatch;
+
+/* 两档分级告警：bRising 为真时"越大越严"(val>Upper 触发、val<Lower 恢复)，为假时反之
+   —— 与本工程"Upper=触发、Lower=恢复"的既有约定一致(欠压/低温档 Upper 比 Lower 小是刻意的)。
+   三元式给数值回差，VGrd_Latch 给时间去抖(触发2拍/释放3拍)。
+   bValid=false(采样失效)或 Upper==0(该档禁用) 时该档恒不触发。返回 0/1/2。 */
+static uint8_t Alm_Grade2(tAlmLatch *pt, int32_t lVal,
+                          int32_t lUp1, int32_t lLo1,
+                          int32_t lUp2, int32_t lLo2, bool bRising, bool bValid)
+{
+	bool bC1, bC2;
+
+	if (bRising)
+	{
+		bC1 = bValid && (0 != lUp1) && (pt->bL1 ? (lVal > lLo1) : (lVal > lUp1));
+		bC2 = bValid && (0 != lUp2) && (pt->bL2 ? (lVal > lLo2) : (lVal > lUp2));
+	}
+	else
+	{
+		bC1 = bValid && (0 != lUp1) && (pt->bL1 ? (lVal < lLo1) : (lVal < lUp1));
+		bC2 = bValid && (0 != lUp2) && (pt->bL2 ? (lVal < lLo2) : (lVal < lUp2));
+	}
+
+	VGrd_Latch(&pt->bL1, &pt->byC1, bC1, VGRD_TRIP_CNT, VGRD_REL_CNT);
+	VGrd_Latch(&pt->bL2, &pt->byC2, bC2, VGRD_TRIP_CNT, VGRD_REL_CNT);
+
+	return pt->bL2 ? 2u : (pt->bL1 ? 1u : 0u);
+}
+
 /* 统一三级电压框架(充放对称)：2级(容量参考,仅标志)、软件总压3级(置Ov/Uv,清位交ProtectOV/UV)、截止(仅告警)。
    单体3级(=AFE COV/CUV)由硬件置 Ov_Flg/Uv_Flg,不在此处理。触发阈值==0 表示该档禁用。 */
 void ProtectVoltGraded(void)
@@ -628,10 +683,10 @@ void ProtectVoltGraded(void)
 	else VGrd_Latch(&s_bDsgL2, &byDsgL2Cnt, (wVolMin < wDsgL2) && !bCHGING, VGRD_TRIP_CNT, VGRD_REL_CNT);
 
 	/* ---- 软件总压3级:只置位,清位由 ProtectOV/ProtectUV 负责(带总压守卫) ---- */
-	if (0 != wOvTot && wBatV > wOvTot) { if (++byOvTotCnt >= VGRD_TRIP_CNT) { pro_flg.tBits.Ov_Flg = 1; byOvTotCnt = 0; } }
+	if (0 != wOvTot && wBatV > wOvTot) { if (++byOvTotCnt >= VGRD_OVUV_TRIP_CNT) { pro_flg.tBits.Ov_Flg = 1; byOvTotCnt = 0; } }
 	else byOvTotCnt = 0;
 
-	if (0 != wUvTot && wBatV < wUvTot) { if (++byUvTotCnt >= VGRD_TRIP_CNT) { pro_flg.tBits.Uv_Flg = 1; byUvTotCnt = 0; } }
+	if (0 != wUvTot && wBatV < wUvTot) { if (++byUvTotCnt >= VGRD_OVUV_TRIP_CNT) { pro_flg.tBits.Uv_Flg = 1; byUvTotCnt = 0; } }
 	else byUvTotCnt = 0;
 
 	/* ---- 截止(仅告警) ---- */
@@ -761,24 +816,76 @@ void ProtectReChgInhibit(void)
 	}  
 }
 
+/* 过流三次闩锁：充电侧(1级+2级合计)与放电侧各自统计「触发上升沿」次数，
+   连续达到 OC_LATCH_TRIP_CNT 次即闩锁 —— 此后延时恢复路径一律不放行，
+   充电过流只能由「放电」解除，放电过流只能由「充电」解除。
+   计数只在反向动作真正解除保护时清零，故体现的是「连续」触发。 */
+static uint8_t s_byOccTripCnt = 0;
+static uint8_t s_byOcdTripCnt = 0;
+static bool    s_bOccLatch    = false;
+static bool    s_bOcdLatch    = false;
+
+static void OC_TripCount(bool bNow, bool *pbPrev, uint8_t *pbyCnt, bool *pbLatch)
+{
+    if (bNow && !(*pbPrev))          /* 上升沿才计数，避免标志持续为 1 时反复累加 */
+    {
+        if (*pbyCnt < OC_LATCH_TRIP_CNT)
+            (*pbyCnt)++;
+        if (*pbyCnt >= OC_LATCH_TRIP_CNT)
+            *pbLatch = true;
+    }
+    *pbPrev = bNow;
+}
+
+static void ProtectOCLatch(void)
+{
+    static bool s_bPrevOcc1 = false, s_bPrevOcc2 = false;
+    static bool s_bPrevOcd1 = false, s_bPrevOcd2 = false;
+
+    OC_TripCount(pro_flg.tBits.Occ1_Flg, &s_bPrevOcc1, &s_byOccTripCnt, &s_bOccLatch);
+    OC_TripCount(pro_flg.tBits.Occ2_Flg, &s_bPrevOcc2, &s_byOccTripCnt, &s_bOccLatch);
+    OC_TripCount(pro_flg.tBits.Ocd1_Flg, &s_bPrevOcd1, &s_byOcdTripCnt, &s_bOcdLatch);
+    OC_TripCount(pro_flg.tBits.Ocd2_Flg, &s_bPrevOcd2, &s_byOcdTripCnt, &s_bOcdLatch);
+}
+
+/* SCD 预充试探期间若冒出这些独立故障，说明采样不可信或本就不该放电，
+   应退回冷却而不是把它当成「试探失败」计入重试次数。 */
+static bool ScdBlockingFault(void)
+{
+    return (pro_flg.tBits.Uv_Flg ||                            /* 欠压 */
+            pro_flg.tBits.Utd_Flg || pro_flg.tBits.Otd_Flg ||  /* 放电高/低温 */
+            (0 != (waitpro & (0x01 << waitpro_temp))) ||       /* 温度采样异常 */
+            (0 != (waitpro & (0x01 << waitpro_Vol)))  ||       /* 断线 */
+            g_tBatPackInfo.tBmDiagVal.tBits.u1AfeCommFlg)      /* AFE 通信失效，采样不可信 */
+           ? true : false;
+}
+
 void ProtectOCC1(void)
 {
 	if(!pro_flg.tBits.Occ1_Flg)
 	{
-      if(g_tBatPackInfo.wAbsCur > g_tFaultDataParam.tBattCurr[2].fUpperVal * g_tBatPackCtrl.tEESpec.wBatCapacity && bCHGING)
-     {
-        if (++usOCC1DelayCnt >= OCC1_DELAY_CNT)
-        {
-          pro_flg.tBits.Occ1_Flg = 1;
-          usOCC1DelayCnt = 0;
-          usOCC1RDelayCnt = 0;
-        }
-      }
-      else
-      {
-        usOCC1DelayCnt = 0;
-      }  
-
+		uint8_t i;
+		bool bTrip = false;
+		/* 三级反时限:三档并行独立计时,谁先满谁跳闸,共用 Occ1_Flg 一个故障位。
+		   阈值为 C 率,×wBatCapacity(0.1Ah) 得 0.1A 门限;阈值==0 表示该档禁用。 */
+		for (i = 0; i < N_OC_LEVEL; i++)
+		{
+			float fTh = g_tFaultDataParam.tBattCurr[i].fUpperVal * g_tBatPackCtrl.tEESpec.wBatCapacity;
+			if (bCHGING && (fTh > 0.0f) && ((float)g_tBatPackInfo.wAbsCur > fTh))
+			{
+				if (++usOCCDelayCnt[i] >= c_wOccTripCnt[i]) { bTrip = true; }
+			}
+			else
+			{
+				usOCCDelayCnt[i] = 0;
+			}
+		}
+		if (bTrip)
+		{
+			pro_flg.tBits.Occ1_Flg = 1;
+			for (i = 0; i < N_OC_LEVEL; i++) { usOCCDelayCnt[i] = 0; }
+			usOCC1RDelayCnt = 0;
+		}
 	}
 	else
 	{
@@ -789,9 +896,12 @@ void ProtectOCC1(void)
                 {
                     pro_flg.tBits.Occ1_Flg = 0; 
                     usOCC1RDelayCnt = 0;
+                    s_byOccTripCnt = 0;   /* 反向动作解除：连续计数清零 */
+                    s_bOccLatch    = false;
                 }
         }   
-		else if(g_tBatPackInfo.wAbsCur < g_tFaultDataParam.tBattCurr[2].fLowerVal * g_tBatPackCtrl.tEESpec.wBatCapacity)			
+        else if (s_bOccLatch) { usOCC1RDelayCnt = 0; }   /* 已闩锁：延时恢复不放行 */
+		else if(g_tBatPackInfo.wAbsCur < g_tFaultDataParam.tBattCurr[0].fLowerVal * g_tBatPackCtrl.tEESpec.wBatCapacity)			
         {			
             if(++usOCC1RDelayCnt >= OCC1R_DELAY_CNT)				
             {
@@ -812,20 +922,29 @@ void ProtectOCC1(void)
 void ProtectOCD1(void)
 {
 	if(!pro_flg.tBits.Ocd1_Flg)
-	{     
-      if((g_tBatPackInfo.wAbsCur > (g_tFaultDataParam.tBattCurr[5].fUpperVal * g_tBatPackCtrl.tEESpec.wBatCapacity)) && bDSGING)
-      {
-        if (++usOCD1DelayCnt >= OCD1_DELAY_CNT)
-        {
-          pro_flg.tBits.Ocd1_Flg = 1;
-          usOCD1DelayCnt = 0;
-          usOCD1RDelayCnt = 0;
-        }
-      }
-      else
-      {
-        usOCD1DelayCnt = 0;
-      }  
+	{
+		uint8_t i;
+		bool bTrip = false;
+		/* 三级反时限:三档并行独立计时,谁先满谁跳闸,共用 Ocd1_Flg 一个故障位。
+		   阈值为 C 率,×wBatCapacity(0.1Ah) 得 0.1A 门限;阈值==0 表示该档禁用。 */
+		for (i = 0; i < N_OC_LEVEL; i++)
+		{
+			float fTh = g_tFaultDataParam.tBattCurr[i + N_OC_LEVEL].fUpperVal * g_tBatPackCtrl.tEESpec.wBatCapacity;
+			if (bDSGING && (fTh > 0.0f) && ((float)g_tBatPackInfo.wAbsCur > fTh))
+			{
+				if (++usOCDDelayCnt[i] >= c_wOcdTripCnt[i]) { bTrip = true; }
+			}
+			else
+			{
+				usOCDDelayCnt[i] = 0;
+			}
+		}
+		if (bTrip)
+		{
+			pro_flg.tBits.Ocd1_Flg = 1;
+			for (i = 0; i < N_OC_LEVEL; i++) { usOCDDelayCnt[i] = 0; }
+			usOCD1RDelayCnt = 0;
+		}
 	}
 	else
 	{
@@ -836,9 +955,12 @@ void ProtectOCD1(void)
             {
                 pro_flg.tBits.Ocd1_Flg = 0;   /* 修正:充电解除应清OCD1标志(原误清Uv_Flg,致OCD1永不经充电解除且误清欠压) */
                 usOCD1RDelayCnt = 0;
+                s_byOcdTripCnt = 0;   /* 反向动作解除：连续计数清零 */
+                s_bOcdLatch    = false;
             }
         }
-		else if(g_tBatPackInfo.wAbsCur < g_tFaultDataParam.tBattCurr[5].fLowerVal * g_tBatPackCtrl.tEESpec.wBatCapacity)			
+        else if (s_bOcdLatch) { usOCD1RDelayCnt = 0; }   /* 已闩锁：延时恢复不放行 */
+		else if(g_tBatPackInfo.wAbsCur < g_tFaultDataParam.tBattCurr[3].fLowerVal * g_tBatPackCtrl.tEESpec.wBatCapacity)			
         {			
             if(++usOCD1RDelayCnt >= OCD1R_DELAY_CNT)				
             {
@@ -870,8 +992,11 @@ void ProtectOCC2(void)
       {
         pro_flg.tBits.Occ2_Flg = 0;
         usOCC2RDelayCnt = 0;
+        s_byOccTripCnt = 0;   /* 反向动作解除：连续计数清零 */
+        s_bOccLatch    = false;
       }
     }
+    else if (s_bOccLatch) { usOCC2RDelayCnt = 0; }   /* 已闩锁：延时恢复不放行 */
 
      else if(!bCHGING)				// && !ReadChgDet()
         {			
@@ -906,8 +1031,11 @@ void ProtectOCD2(void)
             {
                 pro_flg.tBits.Ocd2_Flg = 0;   /* 修正:充电解除应清OCD2标志(原误清Uv_Flg) */
                 usOCD2RDelayCnt = 0;
+                s_byOcdTripCnt = 0;   /* 反向动作解除：连续计数清零 */
+                s_bOcdLatch    = false;
             }
         }
+        else if (s_bOcdLatch) { usOCD2RDelayCnt = 0; }   /* 已闩锁：延时恢复不放行 */
 		else if(!bDSGING )		//		&& !ReadDsgDet()
         {			
             if(++usOCD2RDelayCnt >= OCD2R_DELAY_CNT)				
@@ -1092,37 +1220,165 @@ void ProtectWait(void)
   
 }
 
+/* 单体压差3级保护：充放都关。1/2 级(tCellVolt[6]/[7])仍只告警，见 DIAG_GradedAlarm()。
+   纯软件故障，AFE 的 R0 没有压差位，故不调 CleanFlg()（同温度类保护的既有做法）。
+   阈值==0 表示禁用 —— tCellVolt[8] 此前一直闲置，老板子 EEPROM 里很可能是 0，必须守卫。 */
+void ProtectVoltDiff(void)
+{
+	uint16_t wVMax = g_tBatPackInfo.tCell.wVolMax;
+	uint16_t wVMin = g_tBatPackInfo.tCell.wVolMin;
+	uint16_t wDiff = (wVMax > wVMin) ? (uint16_t)(wVMax - wVMin) : 0u;
+	bool     bOk   = (0u != wVMax) && (0u != wVMin);   /* 采样有效，同 DIAG_GradedAlarm 判据 */
+
+	if (!pro_flg.tBits.DiffV_Flg)
+	{
+		if (bOk && (0u != g_tFaultDataParam.tCellVolt[8].wUpperVal)
+		        && (wDiff > g_tFaultDataParam.tCellVolt[8].wUpperVal))
+		{
+			if (++usVDiffDelayCnt >= VDIFF_DELAY_CNT)
+			{
+				pro_flg.tBits.DiffV_Flg = 1;
+				usVDiffDelayCnt = 0;
+				usVDiffRDelayCnt = 0;
+			}
+		}
+		else { usVDiffDelayCnt = 0; }
+	}
+	else
+	{
+		if (!bOk || (wDiff < g_tFaultDataParam.tCellVolt[8].wLowerVal))
+		{
+			if (++usVDiffRDelayCnt >= VDIFFR_DELAY_CNT)
+			{
+				pro_flg.tBits.DiffV_Flg = 0;
+				usVDiffDelayCnt = 0;
+				usVDiffRDelayCnt = 0;
+			}
+		}
+		else { usVDiffRDelayCnt = 0; }
+	}
+}
+
+
+/* 分级告警(1/2级只上报不动作)：填 g_tBatPackInfo.tFaultLevel，**绝不写 pro_flg**，
+   因此 MosCtrl() 完全不受影响 —— 1/2 级不会关任何 MOS。
+   3 级用既有保护结果回填，使字段语义 0/1/2/3 连贯。
+   阈值分档见 App.c 的 FaultLevelInit()：tCellTemp[0][1]=高温1/2级、[3][4]=低温1/2级、
+   [6][7]=温差1/2级；tCellVolt[0][1]=过压1/2级、[3][4]=欠压1/2级、[6][7]=压差1/2级；
+   tBattVolt[0][1]=总压过压1/2级、[3][4]=总压欠压1/2级。 */
+static void DIAG_GradedAlarm(void)
+{
+	static tAlmLatch s_tAlm[8];   /* 0温高 1温低 2压高 3压低 4总压高 5总压低 6温差 7压差 */
+	tBatFaultLevel  *pt = &g_tBatPackInfo.tFaultLevel;
+	tFaultDataParam *pd = &g_tFaultDataParam;
+
+	uint8_t  byTMax = g_tBatPackInfo.tCell.byTempMax;
+	uint8_t  byTMin = g_tBatPackInfo.tCell.byTempMin;
+	uint16_t wVMax  = g_tBatPackInfo.tCell.wVolMax;
+	uint16_t wVMin  = g_tBatPackInfo.tCell.wVolMin;
+	uint16_t wBatV  = g_tBatPackInfo.wBatVolt;
+
+	/* 差值就地算，不落结构体：温度带 +40 偏移，相减后偏移相消；压差单位 mV */
+	uint8_t  byTDiff = (byTMax > byTMin) ? (uint8_t)(byTMax - byTMin) : 0u;
+	uint16_t wVDiff  = (wVMax  > wVMin)  ? (uint16_t)(wVMax - wVMin)  : 0u;
+
+	/* 采样失效时不判，避免误报：温度 0xFF = 采样无效(同 ProtectWait 的判据)，
+	   电压 0 = 断线(同 BrokenDetect 的 broken 判据)。失效期间锁存器照常释放，等级回 0。 */
+	bool bTempOk = (0xFFu != byTMax) && (0xFFu != byTMin);
+	bool bVoltOk = (0u != wVMax) && (0u != wVMin) && (0u != wBatV);
+
+	/* ---- 1/2 级（只告警，不动 MOS） ---- */
+	pt->byECellTempHigh     = Alm_Grade2(&s_tAlm[0], (int32_t)byTMax,
+		pd->tCellTemp[0].byUpperVal, pd->tCellTemp[0].byLowerVal,
+		pd->tCellTemp[1].byUpperVal, pd->tCellTemp[1].byLowerVal, true,  bTempOk);
+	pt->byECellTempLow      = Alm_Grade2(&s_tAlm[1], (int32_t)byTMin,
+		pd->tCellTemp[3].byUpperVal, pd->tCellTemp[3].byLowerVal,
+		pd->tCellTemp[4].byUpperVal, pd->tCellTemp[4].byLowerVal, false, bTempOk);
+	pt->byECellVoltHigh     = Alm_Grade2(&s_tAlm[2], (int32_t)wVMax,
+		pd->tCellVolt[0].wUpperVal,  pd->tCellVolt[0].wLowerVal,
+		pd->tCellVolt[1].wUpperVal,  pd->tCellVolt[1].wLowerVal,  true,  bVoltOk);
+	pt->byECellVoltLow      = Alm_Grade2(&s_tAlm[3], (int32_t)wVMin,
+		pd->tCellVolt[3].wUpperVal,  pd->tCellVolt[3].wLowerVal,
+		pd->tCellVolt[4].wUpperVal,  pd->tCellVolt[4].wLowerVal,  false, bVoltOk);
+	pt->byEBatVoltHigh      = Alm_Grade2(&s_tAlm[4], (int32_t)wBatV,
+		pd->tBattVolt[0].wUpperVal,  pd->tBattVolt[0].wLowerVal,
+		pd->tBattVolt[1].wUpperVal,  pd->tBattVolt[1].wLowerVal,  true,  bVoltOk);
+	pt->byEBatVoltLow       = Alm_Grade2(&s_tAlm[5], (int32_t)wBatV,
+		pd->tBattVolt[3].wUpperVal,  pd->tBattVolt[3].wLowerVal,
+		pd->tBattVolt[4].wUpperVal,  pd->tBattVolt[4].wLowerVal,  false, bVoltOk);
+	pt->byECellDiffTempMuch = Alm_Grade2(&s_tAlm[6], (int32_t)byTDiff,
+		pd->tCellTemp[6].byUpperVal, pd->tCellTemp[6].byLowerVal,
+		pd->tCellTemp[7].byUpperVal, pd->tCellTemp[7].byLowerVal, true,  bTempOk);
+	pt->byECellDiffVoltMuch = Alm_Grade2(&s_tAlm[7], (int32_t)wVDiff,
+		pd->tCellVolt[6].wUpperVal,  pd->tCellVolt[6].wLowerVal,
+		pd->tCellVolt[7].wUpperVal,  pd->tCellVolt[7].wLowerVal,  true,  bVoltOk);
+
+	/* ---- 3 级：用既有保护结果回填，不重复判定 ---- */
+	if (pro_flg.tBits.Otc_Flg || pro_flg.tBits.Otd_Flg) { pt->byECellTempHigh = 3u; }
+	if (pro_flg.tBits.Utc_Flg || pro_flg.tBits.Utd_Flg) { pt->byECellTempLow  = 3u; }
+	if (pro_flg.tBits.Ov_Flg)                           { pt->byECellVoltHigh = 3u; }
+	if (pro_flg.tBits.Uv_Flg)                           { pt->byECellVoltLow  = 3u; }
+	/* 总压 3 级直接比阈值：Ov_Flg/Uv_Flg 由"AFE单体"和"软件总压"两条路共置，无法区分来源 */
+	if (bVoltOk && (0u != pd->tBattVolt[2].wUpperVal) && (wBatV > pd->tBattVolt[2].wUpperVal))
+		{ pt->byEBatVoltHigh = 3u; }
+	if (bVoltOk && (0u != pd->tBattVolt[5].wUpperVal) && (wBatV < pd->tBattVolt[5].wUpperVal))
+		{ pt->byEBatVoltLow  = 3u; }
+	if (pro_flg.tBits.DiffV_Flg) { pt->byECellDiffVoltMuch = 3u; }
+	/* 温差无对应保护动作，故止于 2 级；数组里本就没有温差 3 级槽位。 */
+}
+
+/* 只升不降：改前每个分支都是无条件赋值，"最后命中的 if 覆盖前面"，
+   低SOC(1级)排在 SCD(3级)之后，短路+低SOC 并存时会把等级压成 1 级，
+   而 Port.c 的蜂鸣器只在 3 级鸣叫 —— 等于短路不报警。 */
+#define FLT_RAISE(lv)   do { if ((uint32_t)(lv) > (uint32_t)eMax) { eMax = (eBatFaultLevel)(lv); } } while (0)
+
 void DIAG_FaultLevelTranProcess(void)
 {
-   
+    eBatFaultLevel  eMax = eBmFltNone;
+    tBatFaultLevel *pt   = &g_tBatPackInfo.tFaultLevel;
+
     memset((uint8_t *)&g_tBatPackInfo.tBmFltVal, 0x00, sizeof(g_tBatPackInfo.tBmFltVal) / sizeof(uint8_t));
     /* protect_sata 是 CAN 帧(data_303)专用的保护状态位图，随 CAN 一并移除；此处及以下各处赋值均为死存储 */
 
-    g_tBatPackInfo.eFltLevel = eBmFltNone;
+    DIAG_GradedAlarm();   /* 先算分级告警填 tFaultLevel；它不碰 pro_flg，1/2 级不关 MOS */
+
     if (g_AfeRegs.R0.bitmap.SCD)
     {
         g_tBatPackInfo.tBmFltVal.tBits.u1ShortFlg = 1;
-        g_tBatPackInfo.eFltLevel = eBmFltLevel3;
+        FLT_RAISE(eBmFltLevel3);
     }
     else
     {
       pro_flg.tBits.ShortFlg = 0;
     }
 
-    if (g_tBatPackInfo.wSocShow <= (g_tFaultDataParam.tBattSoc[0].byUpperVal*100))
+    if (g_tBatPackInfo.wSocShow < (g_tFaultDataParam.tBattSoc[0].byUpperVal*100)&&!bCHGING)
     {
         g_tBatPackInfo.tBmFltVal.tBits.uSOCFlg = 1;
-        g_tBatPackInfo.eFltLevel = eBmFltLevel1;
+        pt->byESocLow = 1u;          /* 让 tFaultLevel 与 eFltLevel 自洽 */
+        FLT_RAISE(eBmFltLevel1);
+				if(g_tBatPackInfo.wSocShow < (g_tFaultDataParam.tBattSoc[1].byUpperVal*100))
+				{
+					pt->byESocLow=2u;
+					FLT_RAISE(eBmFltLevel2);	
+				}
+				if(g_tBatPackInfo.wSocShow < (g_tFaultDataParam.tBattSoc[2].byUpperVal*100))
+				{
+					pt->byESocLow=3u;
+					FLT_RAISE(eBmFltLevel3);
+				}
     }
-    
+    else
+    {
+        pt->byESocLow = 0u;
+    }
+
 
     // 温度故障
     if (pro_flg.tBits.Utc_Flg || pro_flg.tBits.Otc_Flg || pro_flg.tBits.Utd_Flg || pro_flg.tBits.Otd_Flg || (waitpro &(0x01 << waitpro_temp)))
     {
         g_tBatPackInfo.tBmFltVal.tBits.u1TempFlg = 1;
-     
-        g_tBatPackInfo.eFltLevel = eBmFltLevel3;
-       
+        FLT_RAISE(eBmFltLevel3);
     }
 
     // 放电故障
@@ -1130,36 +1386,47 @@ void DIAG_FaultLevelTranProcess(void)
     if (pro_flg.tBits.Ocd1_Flg || pro_flg.tBits.Ocd2_Flg || pro_flg.tBits.Utd_Flg || pro_flg.tBits.Otd_Flg)
     {
         g_tBatPackInfo.tBmFltVal.tBits.u1DisChgFlg = 1;
-      
-        g_tBatPackInfo.eFltLevel = eBmFltLevel3;
+        FLT_RAISE(eBmFltLevel3);
     }
 
     // 充电故障
     if (pro_flg.tBits.Occ1_Flg || pro_flg.tBits.Occ2_Flg || pro_flg.tBits.Utc_Flg || pro_flg.tBits.Otc_Flg)
     {
         g_tBatPackInfo.tBmFltVal.tBits.u1ChgFlg = 1;
-      
-        g_tBatPackInfo.eFltLevel = eBmFltLevel3;
+        FLT_RAISE(eBmFltLevel3);
     }
 
       // 总电压故障
       if (s_bChgCutAlarm || s_bDsgCutAlarm)   /* 总压故障镜像单体截止告警:软件总压3级只关MOS不告警 */
        {
            g_tBatPackInfo.tBmFltVal.tBits.u1BatFlg = 1;
-           g_tBatPackInfo.eFltLevel = eBmFltLevel3;
+           FLT_RAISE(eBmFltLevel3);
        }
 
     // 单体电压故障
 
-    if (s_bChgCutAlarm || s_bDsgCutAlarm || (waitpro &(0x01 << waitpro_Vol)))   /* 单体3级(Ov/Uv)只关MOS+标定SOC不告警,截止才告警 */
+    if (s_bChgCutAlarm || s_bDsgCutAlarm || (waitpro &(0x01 << waitpro_Vol)) || pro_flg.tBits.DiffV_Flg)   /* 单体3级(Ov/Uv)只关MOS+标定SOC不告警,截止才告警 */
     {
         g_tBatPackInfo.tBmFltVal.tBits.u1CellFlg = 1;
-        g_tBatPackInfo.eFltLevel = eBmFltLevel3;
+        FLT_RAISE(eBmFltLevel3);
     }
+
+    /* 分级告警并入整机等级：1/2 级能抬高 eFltLevel(供上报/日志)，但不关任何 MOS */
+    FLT_RAISE(pt->byECellTempHigh);
+    FLT_RAISE(pt->byECellTempLow);
+    FLT_RAISE(pt->byECellVoltHigh);
+    FLT_RAISE(pt->byECellVoltLow);
+    FLT_RAISE(pt->byEBatVoltHigh);
+    FLT_RAISE(pt->byEBatVoltLow);
+    FLT_RAISE(pt->byECellDiffTempMuch);
+    FLT_RAISE(pt->byECellDiffVoltMuch);
+
+    g_tBatPackInfo.eFltLevel = eMax;
 
     ExecLogErrStRecord();
 
 }
+#undef FLT_RAISE
 
 static uint8_t s_byScdLoadOffCnt = 0;
 /* 负载移除检测防抖：PA7 高=负载断开，连续 SCD_LOADOFF_CNT 次(×100ms)才确认，滤除抖动 */
@@ -1204,6 +1471,11 @@ void ProtectSCD(void)
             g_eScdState = SCD_STATE_IDLE;
             break;
         }
+        if (ScdBlockingFault())     /* 有独立故障时不做预充试探，重新计时等待 */
+        {
+            g_u64ScdTimer = GetTick_ms();
+            break;
+        }
         g_bScdRecoveryActive = true;
         CleanFlg(AFE_FLAG_SCD);        /* 清陈旧短路锁存:本次预充探测从"清零后重新检测"开始 */
         PDSG_FETControl(true);
@@ -1212,6 +1484,14 @@ void ProtectSCD(void)
         break;
 
     case SCD_STATE_PDSG_CHECK:
+        if (ScdBlockingFault())     /* 试探中出现别的故障：采样不可信，退回冷却且不计重试 */
+        {
+            PDSG_FETControl(false);
+            g_bScdRecoveryActive = false;
+            g_u64ScdTimer = GetTick_ms();
+            g_eScdState = SCD_STATE_COOLDOWN;
+            break;
+        }
         if (g_AfeRegs.R0.bitmap.SCD)
         {
             PDSG_FETControl(false);
@@ -1329,11 +1609,25 @@ void Protection_handle(void)
   ProtectReChgInhibit();   // 复充禁止锁存判定
   ProtectUTC_OTC();
   ProtectUTD_OTD();
+  ProtectOCLatch();   /* 过流触发次数统计，须在四个过流保护之前 */
   ProtectOCC1();
   ProtectOCD1();
+  ProtectOCC2();   /* 原缺失:AFE二级充电过流置位后无人清,Occ2_Flg 永久锁死 */
   ProtectOCD2();
   ProtectWait();
+  ProtectVoltDiff();   /* 压差3级：须在 DIAG_* 之前，同拍内被 3 级回填读到 */
   DIAG_FaultLevelTranProcess();
+
+  /* 首次拿到一整套有效采样后才允许开通路：App_Init 对 g_tBatPackInfo 整体 memset 后
+     故障位全 0，而主循环首轮 execute_timer_tasks 还没跑采样任务，MosCtrl 会拿全零
+     数据走「无故障」分支把 MOS 开出去。 */
+  if (!g_bMosReady
+      && 0 == g_tBatPackInfo.tBmDiagVal.tBits.u1AfeCommFlg
+      && g_tBatPackInfo.tCell.wVolMin != 0 && g_tBatPackInfo.tCell.wVolMin != 0xFFFF
+      && g_tBatPackInfo.tCell.byTempMin != 0xFF)
+  {
+    g_bMosReady = true;
+  }
 }
 
 

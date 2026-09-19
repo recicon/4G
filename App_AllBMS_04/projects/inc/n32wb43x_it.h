@@ -58,6 +58,7 @@ void Delay_ms(uint32_t ms);
 
 
 uint64_t GetTick_ms(void);
+void     Tick_AdvanceMs(uint64_t ms);   /* STOP2 期间 SysTick 冻结，醒来后把睡掉的时长补进 Tick_ms */
 
 
 #ifdef __cplusplus

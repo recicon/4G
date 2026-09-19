@@ -40,7 +40,9 @@ extern "C" {
 
 
 
+extern bool g_bBleInitOk;   /* BLE 初始化是否走完握手；false = cfg_ble() 超时退出 */
 void ble_init(void);
 void ble_loop(void);
+bool ble_set_adv(bool bOn);   /* 开/关广播(AT+ADVEN)并限时等 OK；深休眠入睡前关、唤醒后开 */
 
 #endif 

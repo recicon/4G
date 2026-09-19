@@ -103,10 +103,13 @@ void Init_Handle(void)
     Clk_Init();
     Port_Config();
     HWDG_Wake_Init();   // PC0 硬件看门狗WAKE：唤醒后保存运行数据
+    HWDG_Feed();        // 立即喂一次：主循环首次喂狗在上电约 2.2s 后(Init ~0.34s + Port.c 的 30x10ms x6)，
+                        // 期间原本只靠 TPL5010 的 WAKE 中断兜底，窗口偏紧
     Usart485_Init();
     Uart_Init();
     ADC_Initial();
     AFE_Iicinit();
+    HWDG_Feed();        // AFE_Iicinit 内含 303ms 阻塞延时，之后再补一次
     AX24_SI2CInit();
     App_Init();
     FaultLevelInit();
@@ -126,7 +129,6 @@ void Init_Handle(void)
 
 int main(void)
 {
-
     Init_Handle();
     init_all_tasks();
     while (1)
@@ -139,7 +141,7 @@ int main(void)
 #if EN_4GCOMM
         Comm4G_Loop();
 #endif
-        if (g_bHwdgSaveReq) { g_bHwdgSaveReq = false; HWDG_SaveRunData(); HWDG_Feed(); DVC1124_WakeUp(); }  // PC0看门狗WAKE：存数据+喂狗+硬重启AFE
+        if (g_bHwdgSaveReq) { g_bHwdgSaveReq = false; HWDG_SaveRunData(); HWDG_Feed(); DVC1124_WakeUp(); }  // PC0看门狗WAKE：存数据+喂狗+清 AFE 锁存位(DVC1124_WakeUp 现已只剩 CleanError)
         Shallow_Sleep();
         Deep_Sleep();	
     }
